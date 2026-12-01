@@ -40,10 +40,21 @@ const CallContext = createContext<CallContextValue>({
 
 export const useCall = () => useContext(CallContext);
 
+// MEJORA: Servidores STUN + TURN para conexiones difíciles
 const ICE_SERVERS: RTCConfiguration = {
   iceServers: [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
+    {
+      urls: "turn:openrelay.metered.ca:80",
+      username: "openrelayproject",
+      credential: "openrelayproject",
+    },
+    {
+      urls: "turn:openrelay.metered.ca:443",
+      username: "openrelayproject",
+      credential: "openrelayproject",
+    },
   ],
 };
 
@@ -65,7 +76,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
 
   const [isMuted, setIsMuted] = useState(false);
   const [isCameraOff, setIsCameraOff] = useState(false);
-  const [isScreenSharing, setIsScreenSharing] = useState(false); // NUEVO ESTADO
+  const [isScreenSharing, setIsScreenSharing] = useState(false);
   const [callSeconds, setCallSeconds] = useState(0);
 
   const socketRef = useRef<Socket | null>(null);
@@ -74,7 +85,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
   const remoteStreamRef = useRef<MediaStream | null>(null);
   const pendingCandidatesRef = useRef<RTCIceCandidateInit[]>([]);
 
-  // Ref para el audio del tono de llamada
   const ringtoneRef = useRef<HTMLAudioElement | null>(null);
 
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -87,7 +97,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
   const remotePeerRef = useRef(remotePeer);
   remotePeerRef.current = remotePeer;
 
-  // Inicializar el tono de llamada
   useEffect(() => {
     ringtoneRef.current = new Audio("/ringtone.mp3");
     ringtoneRef.current.loop = true;
@@ -99,7 +108,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Limpiar recursos de audio/video y conexión WebRTC
   const cleanupCall = useCallback(() => {
     if (pcRef.current) {
       pcRef.current.onicecandidate = null;
@@ -121,7 +129,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
 
-    // Detener el tono de llamada si estaba sonando
     if (ringtoneRef.current) {
       ringtoneRef.current.pause();
       ringtoneRef.current.currentTime = 0;
@@ -132,11 +139,10 @@ export function CallProvider({ children }: { children: ReactNode }) {
     setIncomingOffer(null);
     setIsMuted(false);
     setIsCameraOff(false);
-    setIsScreenSharing(false); // Resetear compartir pantalla
+    setIsScreenSharing(false);
     setCallSeconds(0);
   }, []);
 
-  // Vincular streams a los elementos <video> / <audio> cuando cambie la UI
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current) {
       localVideoRef.current.srcObject = localStreamRef.current;
@@ -149,7 +155,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     }
   }, [callStatus, callType, isScreenSharing]);
 
-  // Temporizador de llamada activa
   useEffect(() => {
     if (callStatus !== "connected") return;
 
@@ -160,7 +165,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     return () => clearInterval(timer);
   }, [callStatus]);
 
-  // Crear RTCPeerConnection
   const createPeerConnection = useCallback(
     (targetUserId: number) => {
       const pc = new RTCPeerConnection(ICE_SERVERS);
@@ -203,7 +207,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     [cleanupCall],
   );
 
-  // Obtener acceso a micrófono / cámara
   const getUserMediaStream = async (type: CallType) => {
     try {
       return await navigator.mediaDevices.getUserMedia({
@@ -235,7 +238,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  // Conexión Socket.IO global para señalización de llamadas
   useEffect(() => {
     if (!token || !user) return;
 
@@ -246,7 +248,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
 
     socketRef.current = socket;
 
-    // Llamada entrante
     socket.on("call:incoming", (data: IncomingCallData) => {
       if (callStatusRef.current !== "idle") {
         socket.emit("call:reject", {
@@ -265,7 +266,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
       setIncomingOffer(data.offer);
       setCallStatus("ringing");
 
-      // Reproducir tono de llamada
       if (ringtoneRef.current) {
         ringtoneRef.current
           .play()
@@ -273,14 +273,13 @@ export function CallProvider({ children }: { children: ReactNode }) {
       }
     });
 
-    // El destinatario aceptó la llamada
     socket.on(
       "call:accepted",
       async (data: {
         fromUserId: number;
         answer: RTCSessionDescriptionInit;
       }) => {
-        if (ringtoneRef.current) ringtoneRef.current.pause(); // Detener tono
+        if (ringtoneRef.current) ringtoneRef.current.pause();
         if (!pcRef.current) return;
 
         try {
@@ -301,7 +300,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
       },
     );
 
-    // Candidatos ICE recibidos
     socket.on(
       "call:ice-candidate",
       async (data: { fromUserId: number; candidate: RTCIceCandidateInit }) => {
@@ -320,22 +318,19 @@ export function CallProvider({ children }: { children: ReactNode }) {
       },
     );
 
-    // Llamada rechazada
     socket.on("call:rejected", (data: { reason?: string }) => {
-      if (ringtoneRef.current) ringtoneRef.current.pause(); // Detener tono
+      if (ringtoneRef.current) ringtoneRef.current.pause();
       toast.error(data.reason || "Llamada rechazada");
       cleanupCall();
     });
 
-    // Usuario no conectado
     socket.on("call:unavailable", (data: { reason?: string }) => {
       toast.error(data.reason || "Usuario no disponible");
       cleanupCall();
     });
 
-    // La otra persona colgó
     socket.on("call:ended", () => {
-      if (ringtoneRef.current) ringtoneRef.current.pause(); // Detener tono
+      if (ringtoneRef.current) ringtoneRef.current.pause();
       toast("Llamada finalizada", { icon: "📵" });
       cleanupCall();
     });
@@ -347,7 +342,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     };
   }, [token, user, cleanupCall]);
 
-  // Iniciar una llamada saliente
   const startCall = async (targetUser: PeerInfo, type: CallType) => {
     if (!socketRef.current || !user) {
       toast.error("Sin conexión al servidor de llamadas");
@@ -388,9 +382,8 @@ export function CallProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  // Aceptar llamada entrante
   const acceptIncomingCall = async () => {
-    if (ringtoneRef.current) ringtoneRef.current.pause(); // Detener tono
+    if (ringtoneRef.current) ringtoneRef.current.pause();
     if (!socketRef.current || !remotePeer || !incomingOffer) return;
 
     try {
@@ -428,9 +421,8 @@ export function CallProvider({ children }: { children: ReactNode }) {
     }
   };
 
-  // Rechazar llamada entrante
   const rejectIncomingCall = () => {
-    if (ringtoneRef.current) ringtoneRef.current.pause(); // Detener tono
+    if (ringtoneRef.current) ringtoneRef.current.pause();
     if (socketRef.current && remotePeer) {
       socketRef.current.emit("call:reject", {
         toUserId: remotePeer.id,
@@ -440,7 +432,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     cleanupCall();
   };
 
-  // Colgar llamada activa o saliente
   const hangUpCall = () => {
     if (socketRef.current && remotePeerRef.current) {
       socketRef.current.emit("call:hangup", {
@@ -450,7 +441,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     cleanupCall();
   };
 
-  // Silenciar / activar micrófono
   const toggleMute = () => {
     if (!localStreamRef.current) return;
     const audioTracks = localStreamRef.current.getAudioTracks();
@@ -461,7 +451,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     setIsMuted(nextMuted);
   };
 
-  // Encender / apagar cámara
   const toggleCamera = () => {
     if (!localStreamRef.current) return;
     const videoTracks = localStreamRef.current.getVideoTracks();
@@ -472,7 +461,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     setIsCameraOff(nextOff);
   };
 
-  // --- NUEVA FUNCIÓN PARA COMPARTIR PANTALLA ---
   const toggleScreenShare = async () => {
     if (!pcRef.current || !localStreamRef.current) return;
 
@@ -485,7 +473,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
     }
 
     if (isScreenSharing) {
-      // Volver a la cámara
       try {
         const cameraStream = await navigator.mediaDevices.getUserMedia({
           video: true,
@@ -509,7 +496,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
         toast.error("No se pudo encender la cámara");
       }
     } else {
-      // Empezar a compartir pantalla
       try {
         const screenStream = await navigator.mediaDevices.getDisplayMedia({
           video: true,
@@ -528,7 +514,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
 
         setIsScreenSharing(true);
 
-        // Si el usuario detiene la pantalla desde el navegador, volvemos a la cámara
         screenTrack.onended = async () => {
           try {
             const cameraStream = await navigator.mediaDevices.getUserMedia({
@@ -547,11 +532,17 @@ export function CallProvider({ children }: { children: ReactNode }) {
             setIsScreenSharing(false);
             setIsCameraOff(false);
           } catch (e) {
-            console.log(e);
+            console.log("No se pudo restaurar la cámara", e);
           }
         };
-      } catch (err) {
-        console.error("Error al compartir pantalla:", err);
+      } catch (err: any) {
+        // MEJORA: Manejo de error si el usuario cancela
+        if (err.name === "NotAllowedError") {
+          toast.error("Compartir pantalla cancelado");
+        } else {
+          console.error("Error al compartir pantalla:", err);
+          toast.error("Error al compartir pantalla");
+        }
       }
     }
   };
@@ -573,10 +564,8 @@ export function CallProvider({ children }: { children: ReactNode }) {
     >
       {children}
 
-      {/* Audio remoto oculto para llamadas de solo voz */}
       <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
-      {/* MODAL DE LLAMADA ENTRANTE */}
       {callStatus === "ringing" && remotePeer && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-sm bg-[#192734] border border-[#38444d] rounded-3xl p-6 text-center text-white shadow-2xl">
@@ -622,11 +611,9 @@ export function CallProvider({ children }: { children: ReactNode }) {
         </div>
       )}
 
-      {/* PANTALLA DE LLAMADA SALIENTE O EN CURSO */}
       {(callStatus === "calling" || callStatus === "connected") &&
         remotePeer && (
           <div className="fixed inset-0 z-50 bg-[#0f171e]/95 backdrop-blur flex flex-col items-center justify-between p-6 text-white">
-            {/* CABECERA */}
             <div className="text-center z-10 mt-2">
               <h3 className="text-xl font-bold">{remotePeer.name}</h3>
               <p className="text-sm text-sky-400 mt-0.5">
@@ -638,7 +625,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
               </p>
             </div>
 
-            {/* ÁREA CENTRAL */}
             <div className="relative w-full max-w-4xl flex-1 my-4 rounded-3xl overflow-hidden bg-[#192734] border border-[#38444d] flex items-center justify-center">
               {callType === "video" ? (
                 <>
@@ -649,7 +635,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
                     className="w-full h-full object-cover"
                   />
 
-                  {/* VISTA PREVIA (PIP) - Ahora muestra la pantalla si se está compartiendo */}
                   <div className="absolute bottom-4 right-4 w-32 sm:w-44 aspect-video rounded-2xl overflow-hidden border-2 border-sky-500 bg-black shadow-xl">
                     <video
                       ref={localVideoRef}
@@ -694,7 +679,6 @@ export function CallProvider({ children }: { children: ReactNode }) {
               )}
             </div>
 
-            {/* CONTROLES INFERIORES */}
             <div className="flex items-center gap-4 z-10 mb-2">
               <button
                 type="button"
@@ -720,18 +704,18 @@ export function CallProvider({ children }: { children: ReactNode }) {
                         : "bg-[#253341] hover:bg-[#304253] text-white"
                     }`}
                     title={isCameraOff ? "Encender cámara" : "Apagar cámara"}
-                    disabled={isScreenSharing} // Deshabilitar si está compartiendo pantalla
+                    disabled={isScreenSharing}
                   >
                     {isCameraOff ? "🚫" : "📹"}
                   </button>
 
-                  {/* NUEVO BOTÓN: COMPARTIR PANTALLA */}
+                  {/* MEJORA: Botón de compartir pantalla con animación */}
                   <button
                     type="button"
                     onClick={toggleScreenShare}
                     className={`w-13 h-13 rounded-full flex items-center justify-center text-xl transition ${
                       isScreenSharing
-                        ? "bg-sky-500 text-white"
+                        ? "bg-red-500 hover:bg-red-600 text-white animate-pulse"
                         : "bg-[#253341] hover:bg-[#304253] text-white"
                     }`}
                     title={
@@ -740,7 +724,7 @@ export function CallProvider({ children }: { children: ReactNode }) {
                         : "Compartir pantalla"
                     }
                   >
-                    🖥️
+                    {isScreenSharing ? "🛑" : "🖥️"}
                   </button>
                 </>
               )}
