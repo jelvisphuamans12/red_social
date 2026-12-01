@@ -26,21 +26,19 @@ const PORT = process.env.PORT || 4000;
 const httpServer = http.createServer(app);
 const allowedOrigins = [
   "http://localhost:5173",
-  "http://localhost:5174",
-  ...(process.env.CLIENT_URL
-    ? process.env.CLIENT_URL.split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-    : []),
+  "http://192.168.109.13:5173",
+  "http://redsocial.home.arpa:5173",
+  "http://app.redsocial.home.arpa:5173", // <-- AÑADIR
+  "http://api.redsocial.home.arpa:4000", // <-- AÑADIR
 ];
 
 const isOriginAllowed = (origin?: string) => {
   if (!origin) return true;
   if (allowedOrigins.includes(origin)) return true;
-  if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)) return true;
+  // Permite cualquier IP de tu red actual (así no tienes que cambiar esto cada vez)
+  if (/^http:\/\/192\.168\.109\.\d+:5173$/i.test(origin)) return true;
   return false;
 };
-
 const io = new Server(httpServer, {
   cors: {
     origin: (origin, callback) => {

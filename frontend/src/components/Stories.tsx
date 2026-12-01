@@ -854,8 +854,20 @@ export default function Stories({ user }: StoriesProps) {
                 )}
                 <div>
                   <p className="font-bold text-sm">{activeStory.author.name}</p>
-                  <p className="text-xs text-gray-300">
-                    {formatTime(activeStory.createdAt)}
+                  <p className="text-xs text-gray-300 flex items-center gap-1.5">
+                    <span>{formatTime(activeStory.createdAt)}</span>
+                    <span>·</span>
+                    <span
+                      className={`font-semibold ${
+                        activeStory.privacy === "GLOBAL"
+                          ? "text-emerald-300"
+                          : "text-sky-300"
+                      }`}
+                    >
+                      {activeStory.privacy === "GLOBAL"
+                        ? "🌐 Global"
+                        : "👥 Solo amigos"}
+                    </span>
                   </p>
                 </div>
               </div>
