@@ -1,24 +1,33 @@
 import { Router, Response, NextFunction } from "express";
-import { PrismaClient } from "@prisma/client";
-import { requireAuth, AuthRequest } from "../middlewares/auth.middleware";
-import { upload } from "../config/upload";
-import { getAcceptedFriendIds } from "./friendship.routes";
-import fs from "fs/promises";
+import { Prisma, PrismaClient } from "@prisma/client";
+import crypto from "crypto";
 import path from "path";
+import { requireAuth, AuthRequest } from "../middlewares/auth.middleware";
+import {
+  postUpload,
+  MAX_FILES,
+  MAX_FILE_MB,
+  MAX_TOTAL_MB,
+} from "../config/upload";
+import { supabase } from "../lib/supabase";
+import { getAcceptedFriendIds } from "./friendship.routes";
 
 const router = Router();
 const prisma = new PrismaClient();
 
-const MAX_FILES = 10;
+const BUCKET = "red-social";
+const MAX_TEXT = 5000;
 
 const REACTION_TYPES = ["LIKE", "LOVE", "HAHA", "WOW", "SAD", "ANGRY"] as const;
-
 type ReactionType = (typeof REACTION_TYPES)[number];
 
+const authorSelect = { id: true, name: true, avatarUrl: true } as const;
+const reactionSelect = { userId: true, type: true } as const;
+
+// ---------------- Utilidades ----------------
+
 function isReactionType(value: unknown): value is ReactionType {
-  return (
-    typeof value === "string" && REACTION_TYPES.includes(value as ReactionType)
-  );
+  return REACTION_TYPES.includes(value as ReactionType);
 }
 
 function countReactions(reactions: { type: string }[]) {
@@ -30,256 +39,253 @@ function countReactions(reactions: { type: string }[]) {
     SAD: 0,
     ANGRY: 0,
   };
-
-  for (const reaction of reactions) {
-    if (isReactionType(reaction.type)) {
-      counts[reaction.type]++;
-    }
+  for (const { type } of reactions) {
+    if (isReactionType(type)) counts[type]++;
   }
-
   return counts;
 }
 
-// Determinar el tipo de archivo
+function summarizeReactions(
+  reactions: { userId: unknown; type: string }[],
+  userId: unknown,
+) {
+  return {
+    myReaction: reactions.find((r) => r.userId === userId)?.type ?? null,
+    reactionCounts: countReactions(reactions),
+    reactionsCount: reactions.length,
+  };
+}
+
+function parseId(value: unknown): number | null {
+  const id = Number(value);
+  return Number.isInteger(id) && id > 0 ? id : null;
+}
+
 function getMediaType(mimeType: string): string {
-  if (mimeType.startsWith("image/")) {
-    return "IMAGE";
-  }
-
-  if (mimeType.startsWith("video/")) {
-    return "VIDEO";
-  }
-
+  if (mimeType.startsWith("image/")) return "IMAGE";
+  if (mimeType.startsWith("video/")) return "VIDEO";
   return "DOCUMENT";
 }
 
-// Eliminar archivos subidos si ocurre un error
-async function deleteUploadedFiles(files: Express.Multer.File[]) {
-  await Promise.all(
-    files.map(async (file) => {
-      try {
-        await fs.unlink(path.join(process.cwd(), "uploads", file.filename));
-      } catch (error) {
-        console.error(
-          `No se pudo eliminar el archivo ${file.filename}:`,
-          error,
-        );
-      }
-    }),
+function isUniqueConflict(error: unknown) {
+  return (
+    error instanceof Prisma.PrismaClientKnownRequestError &&
+    error.code === "P2002"
   );
 }
 
-// Middleware para recibir hasta 10 archivos
+// Regla única de visibilidad: propias, de amigos o globales.
+async function visiblePostsWhere(
+  userId: Parameters<typeof getAcceptedFriendIds>[0],
+) {
+  const friendIds = await getAcceptedFriendIds(userId);
+
+  return {
+    author: { isBanned: false },
+    OR: [{ authorId: { in: [userId, ...friendIds] } }, { privacy: "GLOBAL" }],
+  } satisfies Prisma.PostWhereInput;
+}
+
+async function isAdminUser(userId: NonNullable<AuthRequest["user"]>["id"]) {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: { role: true },
+  });
+  return user?.role === "ADMIN" || user?.role === "ADMINISTRADOR";
+}
+
+// Envía una notificación ya guardada por Socket.IO
+function emitNotification(
+  req: AuthRequest,
+  notification: { userId: unknown } | null,
+) {
+  if (!notification) return;
+  req.app
+    .get("io")
+    ?.to(`user:${notification.userId}`)
+    .emit("new_notification", notification);
+}
+
+// ---------------- Supabase Storage ----------------
+
+// Obtiene la ruta del objeto dentro del bucket.
+// Devuelve null para URLs ajenas (por ejemplo, las antiguas /uploads/...).
+function getStoragePath(url: string): string | null {
+  const marker = `/storage/v1/object/public/${BUCKET}/`;
+  const index = url.indexOf(marker);
+  if (index === -1) return null;
+  return decodeURIComponent(url.slice(index + marker.length).split("?")[0]);
+}
+
+// Nunca lanza errores: un fallo de limpieza no debe romper la respuesta.
+async function removeFromStorage(paths: string[]) {
+  if (paths.length === 0) return;
+
+  try {
+    const { error } = await supabase.storage.from(BUCKET).remove(paths);
+    if (error) console.error("Error al eliminar de Supabase:", error, paths);
+  } catch (error) {
+    console.error("Error al eliminar de Supabase:", error, paths);
+  }
+}
+
+// Sube en grupos de 3. Anota cada ruta subida para poder limpiar si algo falla.
+async function uploadToStorage(
+  files: Express.Multer.File[],
+  userId: NonNullable<AuthRequest["user"]>["id"],
+  uploadedPaths: string[],
+) {
+  const urls: string[] = new Array(files.length);
+
+  for (let start = 0; start < files.length; start += 3) {
+    // allSettled espera a todas, así no queda ninguna subida sin registrar
+    const results = await Promise.allSettled(
+      files.slice(start, start + 3).map(async (file, offset) => {
+        const extension = path
+          .extname(file.originalname)
+          .toLowerCase()
+          .replace(/[^a-z0-9.]/g, "");
+        const objectPath = `posts/${userId}/${crypto.randomUUID()}${extension}`;
+
+        const { error } = await supabase.storage
+          .from(BUCKET)
+          .upload(objectPath, file.buffer, { contentType: file.mimetype });
+
+        if (error) throw new Error(`Supabase: ${error.message}`);
+
+        uploadedPaths.push(objectPath);
+        urls[start + offset] = supabase.storage
+          .from(BUCKET)
+          .getPublicUrl(objectPath).data.publicUrl;
+      }),
+    );
+
+    const failed = results.find((r) => r.status === "rejected");
+    if (failed?.status === "rejected") throw failed.reason;
+  }
+
+  return urls;
+}
+
+// ---------------- Middleware de subida ----------------
+
 function uploadPostFiles(req: AuthRequest, res: Response, next: NextFunction) {
-  upload.array("files", MAX_FILES)(req, res, async (error: unknown) => {
-    if (error) {
-      const files = Array.isArray(req.files) ? req.files : [];
+  postUpload.array("files", MAX_FILES)(req, res, (error: unknown) => {
+    if (!error) {
+      next();
+      return;
+    }
 
-      await deleteUploadedFiles(files);
+    const { code, message } = error as { code?: string; message?: string };
 
-      const uploadError = error as {
-        code?: string;
-        message?: string;
-      };
-
-      if (uploadError.code === "LIMIT_FILE_SIZE") {
-        res.status(413).json({
-          error: "Cada archivo puede pesar como máximo 50 MB.",
-        });
-        return;
-      }
-
-      if (
-        uploadError.code === "LIMIT_FILE_COUNT" ||
-        uploadError.code === "LIMIT_UNEXPECTED_FILE"
-      ) {
-        res.status(400).json({
-          error:
-            "Solo puedes subir hasta 10 archivos por publicación. Comprueba también que el campo se llame files.",
-        });
-        return;
-      }
-
-      console.error("Error al subir archivos:", error);
-
-      res.status(400).json({
-        error: uploadError.message || "No se pudieron subir los archivos.",
+    if (code === "LIMIT_FILE_SIZE") {
+      res.status(413).json({
+        error: `Cada archivo puede pesar como máximo ${MAX_FILE_MB} MB.`,
       });
       return;
     }
 
-    next();
+    if (code === "LIMIT_FILE_COUNT" || code === "LIMIT_UNEXPECTED_FILE") {
+      res.status(400).json({
+        error: `Solo puedes subir hasta ${MAX_FILES} archivos. El campo debe llamarse files.`,
+      });
+      return;
+    }
+
+    console.error("Error al subir archivos:", error);
+    res
+      .status(400)
+      .json({ error: message || "No se pudieron subir los archivos." });
   });
 }
 
-// GET /api/posts - Obtener publicaciones, archivos, reacciones y comentarios
+// ---------------- Publicaciones ----------------
+
+// GET /api/posts
+// Paginación opcional: ?limit=20&cursor=<id del último post recibido>
 router.get(
   "/",
   requireAuth,
   async (req: AuthRequest, res: Response): Promise<void> => {
     try {
       const userId = req.user!.id;
-      const friendIds = await getAcceptedFriendIds(userId);
-      const allowedAuthorIds = [userId, ...friendIds];
+      const requestedLimit = parseId(req.query.limit);
+      const limit = requestedLimit ? Math.min(requestedLimit, 50) : null;
+      const cursor = parseId(req.query.cursor);
+
+      const commentInclude = {
+        author: { select: authorSelect },
+        reactions: { select: reactionSelect },
+      };
 
       const posts = await prisma.post.findMany({
-        where: {
-          author: {
-            isBanned: false,
-          },
-          OR: [{ authorId: { in: allowedAuthorIds } }, { privacy: "GLOBAL" }],
-        },
+        where: await visiblePostsWhere(userId),
         include: {
-          author: {
-            select: {
-              id: true,
-              name: true,
-              avatarUrl: true,
-            },
-          },
-          media: {
-            orderBy: {
-              position: "asc",
-            },
-          },
+          author: { select: authorSelect },
+          media: { orderBy: { position: "asc" } },
+          reactions: { select: reactionSelect },
           comments: {
-            where: {
-              parentCommentId: null,
-            },
+            where: { parentCommentId: null },
+            orderBy: { createdAt: "asc" },
             include: {
-              author: {
-                select: {
-                  id: true,
-                  name: true,
-                  avatarUrl: true,
-                },
-              },
-              reactions: {
-                select: {
-                  userId: true,
-                  type: true,
-                },
-              },
+              ...commentInclude,
               replies: {
-                orderBy: {
-                  createdAt: "asc",
-                },
-                include: {
-                  author: {
-                    select: {
-                      id: true,
-                      name: true,
-                      avatarUrl: true,
-                    },
-                  },
-                  reactions: {
-                    select: {
-                      userId: true,
-                      type: true,
-                    },
-                  },
-                },
+                orderBy: { createdAt: "asc" },
+                include: commentInclude,
               },
             },
-            orderBy: {
-              createdAt: "asc",
-            },
-          },
-          reactions: {
-            select: {
-              userId: true,
-              type: true,
-            },
           },
         },
-        orderBy: {
-          createdAt: "desc",
-        },
+        orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+        ...(limit ? { take: limit } : {}),
+        ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
       });
 
-      const formattedPosts = posts.map((post) => {
-        const myReaction = post.reactions.find(
-          (reaction) => reaction.userId === userId,
-        );
-
-        const reactionCounts = countReactions(post.reactions);
-
-        const comments = post.comments.map((comment) => {
-          const commentReaction = comment.reactions.find(
-            (reaction) => reaction.userId === userId,
-          );
-
-          const replies = comment.replies.map((reply) => {
-            const replyReaction = reply.reactions.find(
-              (reaction) => reaction.userId === userId,
-            );
-
-            return {
-              ...reply,
-              myReaction: replyReaction?.type ?? null,
-              reactionCounts: countReactions(reply.reactions),
-              reactionsCount: reply.reactions.length,
-              replies: [],
-            };
-          });
+      res.json(
+        posts.map(({ reactions, comments, ...post }) => {
+          const summary = summarizeReactions(reactions, userId);
 
           return {
-            ...comment,
-            myReaction: commentReaction?.type ?? null,
-            reactionCounts: countReactions(comment.reactions),
-            reactionsCount: comment.reactions.length,
-            replies,
+            ...post,
+            myReaction: summary.myReaction,
+            reactionCounts: summary.reactionCounts,
+            likesCount: summary.reactionsCount,
+            comments: comments.map((comment) => ({
+              ...comment,
+              ...summarizeReactions(comment.reactions, userId),
+              replies: comment.replies.map((reply) => ({
+                ...reply,
+                ...summarizeReactions(reply.reactions, userId),
+                replies: [],
+              })),
+            })),
           };
-        });
-
-        return {
-          id: post.id,
-          content: post.content,
-          imageUrl: post.imageUrl,
-          media: post.media,
-          privacy: post.privacy,
-          authorId: post.authorId,
-          createdAt: post.createdAt,
-          updatedAt: post.updatedAt,
-          isEdited: post.isEdited,
-          author: post.author,
-          comments,
-          myReaction: myReaction?.type ?? null,
-          reactionCounts,
-          likesCount: post.reactions.length,
-        };
-      });
-
-      res.json(formattedPosts);
+        }),
+      );
     } catch (error) {
       console.error("Error al obtener publicaciones:", error);
-
-      res.status(500).json({
-        error: "Error al obtener los posts",
-      });
+      res.status(500).json({ error: "Error al obtener los posts" });
     }
   },
 );
 
-// POST /api/posts - Crear publicación con hasta 10 archivos
+// POST /api/posts
 router.post(
   "/",
   requireAuth,
   uploadPostFiles,
   async (req: AuthRequest, res: Response): Promise<void> => {
     const files = Array.isArray(req.files) ? req.files : [];
+    const uploadedPaths: string[] = [];
 
     try {
       const userId = req.user!.id;
-
       const content =
-        typeof req.body.content === "string" ? req.body.content.trim() : "";
-
+        typeof req.body?.content === "string" ? req.body.content.trim() : "";
       const rawPrivacy =
-        typeof req.body.privacy === "string" && req.body.privacy.trim()
+        typeof req.body?.privacy === "string"
           ? req.body.privacy.trim().toUpperCase()
-          : "FRIENDS";
-
+          : "";
       const privacy =
         rawPrivacy === "GLOBAL" || rawPrivacy === "PUBLIC"
           ? "GLOBAL"
@@ -289,163 +295,119 @@ router.post(
         res.status(400).json({
           error: "La publicación debe tener texto o al menos un archivo.",
         });
-
-        await deleteUploadedFiles(files);
         return;
       }
 
-      if (files.length > MAX_FILES) {
+      if (content.length > MAX_TEXT) {
         res.status(400).json({
-          error: "Solo puedes publicar hasta 10 archivos.",
+          error: `El texto no puede superar los ${MAX_TEXT} caracteres.`,
         });
-
-        await deleteUploadedFiles(files);
         return;
       }
 
-      // Mantener imageUrl para compatibilidad con publicaciones antiguas
-      const firstImage = files.find((file) =>
-        file.mimetype.startsWith("image/"),
-      );
+      const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+      if (totalSize > MAX_TOTAL_MB * 1024 * 1024) {
+        res.status(413).json({
+          error: `Los archivos no pueden superar ${MAX_TOTAL_MB} MB en total.`,
+        });
+        return;
+      }
 
-      const imageUrl = firstImage ? `/uploads/${firstImage.filename}` : null;
+      const urls = await uploadToStorage(files, userId, uploadedPaths);
+
+      const media = files.map((file, index) => ({
+        url: urls[index],
+        originalName: file.originalname,
+        mimeType: file.mimetype,
+        fileSize: file.size,
+        mediaType: getMediaType(file.mimetype),
+        position: index,
+        uploadedById: userId,
+      }));
 
       const post = await prisma.post.create({
         data: {
           content,
-          imageUrl,
           privacy,
           authorId: userId,
-
-          media: {
-            create: files.map((file, index) => ({
-              url: `/uploads/${file.filename}`,
-              originalName: file.originalname,
-              mimeType: file.mimetype,
-              fileSize: file.size,
-              mediaType: getMediaType(file.mimetype),
-              position: index,
-              uploadedById: userId,
-            })),
-          },
+          // Se mantiene por compatibilidad con publicaciones antiguas
+          imageUrl: media.find((m) => m.mediaType === "IMAGE")?.url ?? null,
+          media: { create: media },
         },
         include: {
-          author: {
-            select: {
-              id: true,
-              name: true,
-              avatarUrl: true,
-            },
-          },
-          media: {
-            orderBy: {
-              position: "asc",
-            },
-          },
+          author: { select: authorSelect },
+          media: { orderBy: { position: "asc" } },
         },
       });
 
-      res.status(201).json({
-        message: "Publicación creada correctamente",
-        post,
-      });
+      res
+        .status(201)
+        .json({ message: "Publicación creada correctamente", post });
     } catch (error) {
       console.error("Error al crear publicación:", error);
-
-      // Si falla la creación, eliminar los archivos que se subieron
-      await deleteUploadedFiles(files);
-
-      res.status(500).json({
-        error: "Error al guardar la publicación y sus archivos.",
-      });
+      await removeFromStorage(uploadedPaths);
+      res
+        .status(500)
+        .json({ error: "Error al guardar la publicación y sus archivos." });
     }
   },
 );
 
-// POST /api/posts/:id/reaction - Añadir, cambiar o quitar reacción
+// ---------------- Reacciones a publicaciones ----------------
+
+// POST /api/posts/:id/reaction
 router.post(
   "/:id/reaction",
   requireAuth,
   async (req: AuthRequest, res: Response): Promise<void> => {
-    const postId = Number(req.params.id);
-    const userId = req.user!.id;
-    const type = req.body.type;
+    const postId = parseId(req.params.id);
+    const type: unknown = req.body?.type;
 
-    if (!Number.isInteger(postId) || postId <= 0) {
-      res.status(400).json({
-        error: "ID de publicación inválido",
-      });
+    if (!postId) {
+      res.status(400).json({ error: "ID de publicación inválido" });
       return;
     }
-
     if (!isReactionType(type)) {
-      res.status(400).json({
-        error: "Tipo de reacción inválido",
-      });
+      res.status(400).json({ error: "Tipo de reacción inválido" });
       return;
     }
 
     try {
+      const userId = req.user!.id;
+      const visible = await visiblePostsWhere(userId);
+
       const { notification, ...result } = await prisma.$transaction(
         async (tx) => {
-          const post = await tx.post.findUnique({
-            where: { id: postId },
-            select: {
-              id: true,
-              authorId: true,
-            },
+          const post = await tx.post.findFirst({
+            where: { id: postId, ...visible },
+            select: { authorId: true },
+          });
+          if (!post) throw new Error("NOT_FOUND");
+
+          const existing = await tx.reaction.findUnique({
+            where: { postId_userId: { postId, userId } },
           });
 
-          if (!post) {
-            throw new Error("POST_NOT_FOUND");
-          }
+          let myReaction: ReactionType | null = type;
+          let notification = null;
 
-          const existingReaction = await tx.reaction.findUnique({
-            where: {
-              postId_userId: {
-                postId,
-                userId,
-              },
-            },
-          });
-
-          let myReaction: ReactionType | null;
-
-          let createdNotification: Awaited<
-            ReturnType<typeof tx.notification.create>
-          > | null = null;
-
-          if (existingReaction?.type === type) {
-            await tx.reaction.delete({
-              where: { id: existingReaction.id },
-            });
-
+          if (existing?.type === type) {
+            await tx.reaction.delete({ where: { id: existing.id } });
             myReaction = null;
-          } else if (existingReaction) {
+          } else if (existing) {
             await tx.reaction.update({
-              where: { id: existingReaction.id },
+              where: { id: existing.id },
               data: { type },
             });
-
-            myReaction = type;
           } else {
-            await tx.reaction.create({
-              data: {
-                postId,
-                userId,
-                type,
-              },
-            });
-
-            myReaction = type;
+            await tx.reaction.create({ data: { postId, userId, type } });
 
             if (post.authorId !== userId) {
               const actor = await tx.user.findUnique({
                 where: { id: userId },
                 select: { name: true },
               });
-
-              createdNotification = await tx.notification.create({
+              notification = await tx.notification.create({
                 data: {
                   type: "LIKE",
                   content: `${actor?.name || "Un usuario"} reaccionó a tu publicación (${type}).`,
@@ -464,19 +426,12 @@ router.post(
             myReaction,
             likesCount: reactions.length,
             reactionCounts: countReactions(reactions),
-            notification: createdNotification,
+            notification,
           };
         },
       );
 
-      if (notification) {
-        const io = req.app.get("io");
-
-        io?.to(`user:${notification.userId}`).emit(
-          "new_notification",
-          notification,
-        );
-      }
+      emitNotification(req, notification);
 
       res.json({
         message: result.myReaction
@@ -485,66 +440,53 @@ router.post(
         ...result,
       });
     } catch (error) {
-      if (error instanceof Error && error.message === "POST_NOT_FOUND") {
-        res.status(404).json({
-          error: "Publicación no encontrada",
+      if (error instanceof Error && error.message === "NOT_FOUND") {
+        res.status(404).json({ error: "Publicación no encontrada" });
+        return;
+      }
+      if (isUniqueConflict(error)) {
+        res.status(409).json({
+          error: "La reacción ya se estaba procesando. Inténtalo de nuevo.",
         });
         return;
       }
-
       console.error("Error al procesar reacción:", error);
-
-      res.status(500).json({
-        error: "Error al procesar la reacción",
-      });
+      res.status(500).json({ error: "Error al procesar la reacción" });
     }
   },
 );
 
-// POST /api/posts/:id/comments - Añadir comentario o respuesta
+// ---------------- Comentarios ----------------
+
+// POST /api/posts/:id/comments
 // Body: { content: string, parentCommentId?: number }
 router.post(
   "/:id/comments",
   requireAuth,
   async (req: AuthRequest, res: Response): Promise<void> => {
-    const postId = Number(req.params.id);
-    const userId = req.user!.id;
-
+    const postId = parseId(req.params.id);
     const content =
-      typeof req.body.content === "string" ? req.body.content.trim() : "";
+      typeof req.body?.content === "string" ? req.body.content.trim() : "";
+    const rawParent: unknown = req.body?.parentCommentId;
+    const hasParent =
+      rawParent !== undefined && rawParent !== null && rawParent !== "";
+    const parentCommentId = hasParent ? parseId(rawParent) : null;
 
-    const rawParentCommentId = req.body.parentCommentId;
-    let parentCommentId: number | null = null;
-
-    if (
-      rawParentCommentId !== undefined &&
-      rawParentCommentId !== null &&
-      rawParentCommentId !== ""
-    ) {
-      parentCommentId = Number(rawParentCommentId);
-    }
-
-    if (!Number.isInteger(postId) || postId <= 0) {
+    if (!postId) {
       res.status(400).json({ error: "ID de publicación inválido" });
       return;
     }
-
     if (!content) {
       res.status(400).json({ error: "El comentario no puede estar vacío" });
       return;
     }
-
-    if (content.length > 5000) {
-      res
-        .status(400)
-        .json({ error: "El comentario no puede superar los 5000 caracteres" });
+    if (content.length > MAX_TEXT) {
+      res.status(400).json({
+        error: `El comentario no puede superar los ${MAX_TEXT} caracteres`,
+      });
       return;
     }
-
-    if (
-      parentCommentId !== null &&
-      (!Number.isInteger(parentCommentId) || parentCommentId <= 0)
-    ) {
+    if (hasParent && !parentCommentId) {
       res
         .status(400)
         .json({ error: "ID del comentario al que respondes inválido" });
@@ -552,99 +494,69 @@ router.post(
     }
 
     try {
-      const post = await prisma.post.findUnique({
-        where: { id: postId },
-        select: { id: true, authorId: true },
-      });
+      const userId = req.user!.id;
 
+      const post = await prisma.post.findFirst({
+        where: { id: postId, ...(await visiblePostsWhere(userId)) },
+        select: { authorId: true },
+      });
       if (!post) {
         res.status(404).json({ error: "Publicación no encontrada" });
         return;
       }
 
-      let parentComment: { id: number; authorId: number } | null = null;
+      const parent = parentCommentId
+        ? await prisma.comment.findFirst({
+            where: { id: parentCommentId, postId, parentCommentId: null },
+            select: { authorId: true },
+          })
+        : null;
 
-      if (parentCommentId !== null) {
-        parentComment = await prisma.comment.findFirst({
-          where: {
-            id: parentCommentId,
-            postId,
-            parentCommentId: null,
-          },
-          select: {
-            id: true,
-            authorId: true,
-          },
+      if (parentCommentId && !parent) {
+        res.status(404).json({
+          error: "El comentario al que respondes no existe en esta publicación",
         });
+        return;
+      }
 
-        if (!parentComment) {
-          res.status(404).json({
-            error:
-              "El comentario al que intentas responder no existe o no pertenece a esta publicación",
+      // Comentario y notificación se guardan juntos o no se guarda ninguno
+      const { comment, notification } = await prisma.$transaction(
+        async (tx) => {
+          const comment = await tx.comment.create({
+            data: { content, postId, authorId: userId, parentCommentId },
+            include: {
+              author: { select: authorSelect },
+              reactions: { select: reactionSelect },
+            },
           });
-          return;
-        }
-      }
 
-      const comment = await prisma.comment.create({
-        data: {
-          content,
-          postId,
-          authorId: userId,
-          parentCommentId,
+          const recipientId = parent ? parent.authorId : post.authorId;
+          const notification =
+            recipientId === userId
+              ? null
+              : await tx.notification.create({
+                  data: {
+                    type: parent ? "COMMENT_REPLY" : "COMMENT",
+                    content: `${comment.author.name} ${
+                      parent
+                        ? "respondió tu comentario"
+                        : "comentó tu publicación"
+                    }: "${content.substring(0, 100)}"`,
+                    userId: recipientId,
+                  },
+                });
+
+          return { comment, notification };
         },
-        include: {
-          author: {
-            select: {
-              id: true,
-              name: true,
-              avatarUrl: true,
-            },
-          },
-          reactions: {
-            select: {
-              userId: true,
-              type: true,
-            },
-          },
-        },
-      });
+      );
 
-      // Las respuestas notifican al autor del comentario principal.
-      // Los comentarios principales notifican al autor de la publicación.
-      const notificationUserId = parentComment
-        ? parentComment.authorId
-        : post.authorId;
-
-      if (notificationUserId !== userId) {
-        const notification = await prisma.notification.create({
-          data: {
-            type: parentComment ? "COMMENT_REPLY" : "COMMENT",
-            content: parentComment
-              ? `${comment.author.name} respondió tu comentario: "${content.substring(0, 100)}"`
-              : `${comment.author.name} comentó tu publicación: "${content.substring(0, 100)}"`,
-            userId: notificationUserId,
-          },
-        });
-
-        const io = req.app.get("io");
-        io?.to(`user:${notificationUserId}`).emit(
-          "new_notification",
-          notification,
-        );
-      }
+      emitNotification(req, notification);
 
       res.status(201).json({
-        message: parentComment
+        message: parent
           ? "Respuesta añadida correctamente"
           : "Comentario añadido correctamente",
-        comment: {
-          ...comment,
-          myReaction: null,
-          reactionCounts: countReactions([]),
-          reactionsCount: 0,
-          replies: [],
-        },
+        comment: { ...comment, ...summarizeReactions([], userId), replies: [] },
       });
     } catch (error) {
       console.error("Error al crear comentario:", error);
@@ -653,23 +565,15 @@ router.post(
   },
 );
 
-// DELETE /api/posts/:postId/comments/:commentId
-// Solo el autor del comentario o un administrador pueden eliminarlo.
-// Las respuestas y reacciones se eliminan mediante onDelete: Cascade.
+// DELETE /api/posts/:postId/comments/:commentId (autor o administrador)
 router.delete(
   "/:postId/comments/:commentId",
   requireAuth,
   async (req: AuthRequest, res: Response): Promise<void> => {
-    const postId = Number(req.params.postId);
-    const commentId = Number(req.params.commentId);
-    const userId = req.user!.id;
+    const postId = parseId(req.params.postId);
+    const commentId = parseId(req.params.commentId);
 
-    if (
-      !Number.isInteger(postId) ||
-      postId <= 0 ||
-      !Number.isInteger(commentId) ||
-      commentId <= 0
-    ) {
+    if (!postId || !commentId) {
       res
         .status(400)
         .json({ error: "ID de publicación o comentario inválido" });
@@ -677,38 +581,24 @@ router.delete(
     }
 
     try {
-      const [comment, currentUser] = await Promise.all([
-        prisma.comment.findFirst({
-          where: { id: commentId, postId },
-          include: {
-            post: {
-              select: { authorId: true },
-            },
-          },
-        }),
-        prisma.user.findUnique({
-          where: { id: userId },
-          select: { role: true },
-        }),
-      ]);
+      const userId = req.user!.id;
+      const comment = await prisma.comment.findFirst({
+        where: { id: commentId, postId },
+        select: { authorId: true },
+      });
 
       if (!comment) {
         res.status(404).json({ error: "Comentario no encontrado" });
         return;
       }
-
-      const isAdmin =
-        currentUser?.role === "ADMIN" || currentUser?.role === "ADMINISTRADOR";
-
-      const canDelete = comment.authorId === userId || isAdmin;
-
-      if (!canDelete) {
+      if (comment.authorId !== userId && !(await isAdminUser(userId))) {
         res
           .status(403)
           .json({ error: "No tienes permiso para eliminar este comentario" });
         return;
       }
 
+      // Respuestas y reacciones se eliminan con onDelete: Cascade
       await prisma.comment.delete({ where: { id: commentId } });
 
       res.json({
@@ -724,248 +614,164 @@ router.delete(
 );
 
 // POST /api/posts/:postId/comments/:commentId/reaction
-// Añade, cambia o quita la reacción del usuario al comentario.
 router.post(
   "/:postId/comments/:commentId/reaction",
   requireAuth,
   async (req: AuthRequest, res: Response): Promise<void> => {
-    const postId = Number(req.params.postId);
-    const commentId = Number(req.params.commentId);
-    const userId = req.user!.id;
-    const type = req.body.type;
+    const postId = parseId(req.params.postId);
+    const commentId = parseId(req.params.commentId);
+    const type: unknown = req.body?.type;
 
-    if (
-      !Number.isInteger(postId) ||
-      postId <= 0 ||
-      !Number.isInteger(commentId) ||
-      commentId <= 0
-    ) {
+    if (!postId || !commentId) {
       res
         .status(400)
         .json({ error: "ID de publicación o comentario inválido" });
       return;
     }
-
     if (!isReactionType(type)) {
       res.status(400).json({ error: "Tipo de reacción inválido" });
       return;
     }
 
     try {
-      const result = await prisma.$transaction(async (tx) => {
-        const comment = await tx.comment.findFirst({
-          where: { id: commentId, postId },
-          select: {
-            id: true,
-            authorId: true,
-          },
-        });
+      const userId = req.user!.id;
+      const visible = await visiblePostsWhere(userId);
 
-        if (!comment) {
-          throw new Error("COMMENT_NOT_FOUND");
-        }
-
-        const existingReaction = await tx.commentReaction.findUnique({
-          where: {
-            commentId_userId: {
-              commentId,
-              userId,
-            },
-          },
-        });
-
-        let myReaction: ReactionType | null;
-        let createdNotification: Awaited<
-          ReturnType<typeof tx.notification.create>
-        > | null = null;
-
-        if (existingReaction?.type === type) {
-          await tx.commentReaction.delete({
-            where: { id: existingReaction.id },
+      const { notification, ...result } = await prisma.$transaction(
+        async (tx) => {
+          const post = await tx.post.findFirst({
+            where: { id: postId, ...visible },
+            select: { id: true },
           });
-          myReaction = null;
-        } else if (existingReaction) {
-          await tx.commentReaction.update({
-            where: { id: existingReaction.id },
-            data: { type },
-          });
-          myReaction = type;
-        } else {
-          await tx.commentReaction.create({
-            data: {
-              commentId,
-              userId,
-              type,
-            },
-          });
-          myReaction = type;
+          const comment = post
+            ? await tx.comment.findFirst({
+                where: { id: commentId, postId },
+                select: { authorId: true },
+              })
+            : null;
+          if (!comment) throw new Error("NOT_FOUND");
 
-          if (comment.authorId !== userId) {
-            const actor = await tx.user.findUnique({
-              where: { id: userId },
-              select: { name: true },
+          const existing = await tx.commentReaction.findUnique({
+            where: { commentId_userId: { commentId, userId } },
+          });
+
+          let myReaction: ReactionType | null = type;
+          let notification = null;
+
+          if (existing?.type === type) {
+            await tx.commentReaction.delete({ where: { id: existing.id } });
+            myReaction = null;
+          } else if (existing) {
+            await tx.commentReaction.update({
+              where: { id: existing.id },
+              data: { type },
+            });
+          } else {
+            await tx.commentReaction.create({
+              data: { commentId, userId, type },
             });
 
-            createdNotification = await tx.notification.create({
-              data: {
-                type: "COMMENT_REACTION",
-                content: `${actor?.name || "Un usuario"} reaccionó a tu comentario (${type}).`,
-                userId: comment.authorId,
-              },
-            });
+            if (comment.authorId !== userId) {
+              const actor = await tx.user.findUnique({
+                where: { id: userId },
+                select: { name: true },
+              });
+              notification = await tx.notification.create({
+                data: {
+                  type: "COMMENT_REACTION",
+                  content: `${actor?.name || "Un usuario"} reaccionó a tu comentario (${type}).`,
+                  userId: comment.authorId,
+                },
+              });
+            }
           }
-        }
 
-        const reactions = await tx.commentReaction.findMany({
-          where: { commentId },
-          select: { userId: true, type: true },
-        });
+          const reactions = await tx.commentReaction.findMany({
+            where: { commentId },
+            select: { type: true },
+          });
 
-        return {
-          myReaction,
-          reactionsCount: reactions.length,
-          reactionCounts: countReactions(reactions),
-          notification: createdNotification,
-        };
-      });
+          return {
+            myReaction,
+            reactionsCount: reactions.length,
+            reactionCounts: countReactions(reactions),
+            notification,
+          };
+        },
+      );
 
-      if (result.notification) {
-        const io = req.app.get("io");
-        io?.to(`user:${result.notification.userId}`).emit(
-          "new_notification",
-          result.notification,
-        );
-      }
+      emitNotification(req, notification);
 
       res.json({
         message: result.myReaction
           ? "Reacción guardada correctamente"
           : "Reacción eliminada correctamente",
-        myReaction: result.myReaction,
-        reactionsCount: result.reactionsCount,
-        reactionCounts: result.reactionCounts,
+        ...result,
       });
     } catch (error) {
-      if (error instanceof Error && error.message === "COMMENT_NOT_FOUND") {
+      if (error instanceof Error && error.message === "NOT_FOUND") {
         res.status(404).json({ error: "Comentario no encontrado" });
         return;
       }
-
+      if (isUniqueConflict(error)) {
+        res.status(409).json({
+          error: "La reacción ya se estaba procesando. Inténtalo de nuevo.",
+        });
+        return;
+      }
       console.error("Error al reaccionar al comentario:", error);
       res.status(500).json({ error: "No se pudo procesar la reacción" });
     }
   },
 );
 
-// ======================================================
-// DELETE /api/posts/:id - Eliminar publicación
-// El autor o un administrador pueden eliminarla.
-// También elimina los archivos físicos asociados.
-// ======================================================
+// ---------------- Eliminar publicación ----------------
 
+// DELETE /api/posts/:id (autor o administrador)
 router.delete(
   "/:id",
   requireAuth,
   async (req: AuthRequest, res: Response): Promise<void> => {
-    const postId = Number(req.params.id);
-    const userId = req.user!.id;
+    const postId = parseId(req.params.id);
 
-    if (!Number.isInteger(postId) || postId <= 0) {
-      res.status(400).json({
-        error: "ID de publicación inválido",
-      });
+    if (!postId) {
+      res.status(400).json({ error: "ID de publicación inválido" });
       return;
     }
 
     try {
-      const [post, currentUser] = await Promise.all([
-        prisma.post.findUnique({
-          where: { id: postId },
-          include: {
-            media: {
-              select: {
-                url: true,
-              },
-            },
-          },
-        }),
-        prisma.user.findUnique({
-          where: { id: userId },
-          select: { role: true },
-        }),
-      ]);
+      const userId = req.user!.id;
+      const post = await prisma.post.findUnique({
+        where: { id: postId },
+        include: { media: { select: { url: true } } },
+      });
 
       if (!post) {
-        res.status(404).json({
-          error: "Publicación no encontrada",
-        });
+        res.status(404).json({ error: "Publicación no encontrada" });
+        return;
+      }
+      if (post.authorId !== userId && !(await isAdminUser(userId))) {
+        res
+          .status(403)
+          .json({ error: "No tienes permiso para eliminar esta publicación" });
         return;
       }
 
-      const isAdmin =
-        currentUser?.role === "ADMIN" || currentUser?.role === "ADMINISTRADOR";
+      const urls = [post.imageUrl, ...post.media.map((m) => m.url)];
+      const paths = new Set(
+        urls
+          .map((url) => (url ? getStoragePath(url) : null))
+          .filter((p): p is string => p !== null),
+      );
 
-      if (post.authorId !== userId && !isAdmin) {
-        res.status(403).json({
-          error: "No tienes permiso para eliminar esta publicación",
-        });
-        return;
-      }
+      // Primero la base de datos (cascada) y después los archivos
+      await prisma.post.delete({ where: { id: postId } });
+      await removeFromStorage([...paths]);
 
-      // Guardar las rutas antes de eliminar el registro.
-      const fileUrls = new Set<string>();
-
-      if (post.imageUrl) {
-        fileUrls.add(post.imageUrl);
-      }
-
-      post.media.forEach((media) => {
-        fileUrls.add(media.url);
-      });
-
-      // Eliminar publicación y sus registros relacionados.
-      // Prisma eliminará comentarios, reacciones y PostMedia
-      // gracias a las relaciones con onDelete: Cascade.
-      await prisma.post.delete({
-        where: { id: postId },
-      });
-
-      // Eliminar los archivos físicos asociados.
-      for (const fileUrl of fileUrls) {
-        if (!fileUrl.startsWith("/uploads/")) {
-          continue;
-        }
-
-        const filename = path.basename(fileUrl.split("?")[0]);
-
-        if (!filename || filename === "." || filename === "..") {
-          continue;
-        }
-
-        try {
-          await fs.unlink(path.join(process.cwd(), "uploads", filename));
-        } catch (fileError) {
-          const error = fileError as NodeJS.ErrnoException;
-
-          if (error.code !== "ENOENT") {
-            console.error(
-              `No se pudo eliminar el archivo ${filename}:`,
-              fileError,
-            );
-          }
-        }
-      }
-
-      res.json({
-        message: "Publicación eliminada correctamente",
-        postId,
-      });
+      res.json({ message: "Publicación eliminada correctamente", postId });
     } catch (error) {
       console.error("Error al eliminar publicación:", error);
-
-      res.status(500).json({
-        error: "No se pudo eliminar la publicación",
-      });
+      res.status(500).json({ error: "No se pudo eliminar la publicación" });
     }
   },
 );
