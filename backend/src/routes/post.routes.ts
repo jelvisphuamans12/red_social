@@ -1,5 +1,6 @@
 import { Router, Response, NextFunction } from "express";
-import { Prisma, PrismaClient } from "@prisma/client";
+import { prisma } from "../lib/prisma";
+import { Prisma } from "@prisma/client"; // 👈 AGREGADO: Necesario para los tipos de Prisma
 import crypto from "crypto";
 import path from "path";
 import { requireAuth, AuthRequest } from "../middlewares/auth.middleware";
@@ -13,7 +14,6 @@ import { supabase } from "../lib/supabase";
 import { getAcceptedFriendIds } from "./friendship.routes";
 
 const router = Router();
-const prisma = new PrismaClient();
 
 const BUCKET = "red-social";
 const MAX_TEXT = 5000;

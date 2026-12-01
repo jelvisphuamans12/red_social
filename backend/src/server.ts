@@ -2,7 +2,6 @@ import "dotenv/config"; // debe ser la primera línea
 import express, { Request, Response } from "express";
 import cors from "cors";
 import helmet from "helmet";
-import path from "path";
 import http from "http";
 import jwt from "jsonwebtoken";
 import { Server } from "socket.io";
@@ -39,6 +38,7 @@ const isOriginAllowed = (origin?: string) => {
   if (/^http:\/\/192\.168\.109\.\d+:5173$/i.test(origin)) return true;
   return false;
 };
+
 const io = new Server(httpServer, {
   cors: {
     origin: (origin, callback) => {
@@ -72,10 +72,9 @@ app.use(
     credentials: true,
   }),
 );
+
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ limit: "10mb", extended: true }));
-
-app.use("/uploads", express.static(path.join(__dirname, "../uploads")));
 
 // Compartir Socket.IO con las rutas Express
 app.set("io", io);

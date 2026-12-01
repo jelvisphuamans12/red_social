@@ -1,10 +1,9 @@
 // src/lib/storage.ts
-import { PrismaClient } from "@prisma/client";
 import crypto from "crypto";
 import path from "path";
 import { supabase } from "./supabase";
+import { prisma } from "./prisma"; // 👈 IMPORTAMOS LA INSTANCIA ÚNICA
 
-const prisma = new PrismaClient();
 const BUCKET = "red-social";
 
 // Devuelve la ruta dentro del bucket, o null si la URL no es de este bucket

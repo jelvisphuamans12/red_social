@@ -1,6 +1,6 @@
 import { Router, Response } from "express";
 import { Server } from "socket.io";
-import { PrismaClient } from "@prisma/client";
+import { prisma } from "../lib/prisma";
 import multer from "multer";
 
 import { requireAuth, AuthRequest } from "../middlewares/auth.middleware";
@@ -8,7 +8,6 @@ import { postUpload, MAX_FILE_MB, MAX_TOTAL_MB } from "../config/upload";
 import { uploadFile, removeUnusedFiles } from "../lib/storage";
 import { areFriends, getAcceptedFriendIds } from "./friendship.routes";
 
-const prisma = new PrismaClient();
 const router = Router();
 
 router.use(requireAuth);

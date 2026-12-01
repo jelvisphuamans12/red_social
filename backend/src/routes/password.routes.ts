@@ -1,11 +1,10 @@
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
 import { Router, Request, Response } from "express";
-import { PrismaClient } from "@prisma/client";
+import { prisma } from "../lib/prisma";
 import { z } from "zod";
 
 const router = Router();
-const prisma = new PrismaClient();
 
 const forgotPasswordSchema = z.object({
   email: z.string().email(),

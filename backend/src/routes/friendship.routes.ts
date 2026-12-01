@@ -1,9 +1,8 @@
 import { Router, Response } from "express";
-import { PrismaClient } from "@prisma/client";
+import { prisma } from "../lib/prisma";
 import { requireAuth, AuthRequest } from "../middlewares/auth.middleware";
 
 const router = Router();
-const prisma = new PrismaClient();
 
 export async function getAcceptedFriendIds(userId: number): Promise<number[]> {
   if (!Number.isInteger(userId) || userId <= 0) {

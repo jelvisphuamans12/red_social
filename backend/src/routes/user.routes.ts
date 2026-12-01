@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from "express";
 import multer from "multer";
 import { requireAuth, AuthRequest } from "../middlewares/auth.middleware";
 import { uploadFile } from "../lib/storage";
+import { prisma } from "../lib/prisma"; // 👈 Importamos la instancia única
 
 // Avatar y portada: solo imágenes, en memoria, máximo 8 MB
 const IMAGE_TYPES = new Set([
@@ -34,10 +35,7 @@ function singleImage(field: string) {
   };
 }
 
-import { PrismaClient } from "@prisma/client";
-
 const router = Router();
-const prisma = new PrismaClient();
 
 // GET /api/users/me
 router.get(
