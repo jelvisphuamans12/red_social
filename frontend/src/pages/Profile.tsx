@@ -237,7 +237,13 @@ export default function Profile() {
       <header className="h-16.25 border-b border-[#38444d] bg-[#15202b]">
         <div className="max-w-5xl mx-auto px-4 h-full flex items-center justify-between">
           <Link to="/" className="flex items-center gap-2">
-            <span className="text-2xl font-bold text-sky-400">RedSocial</span>
+            {/* LOGO AÑADIDO AQUÍ */}
+            <img
+              src="/logo.png"
+              alt="Ayllu Simi Logo"
+              className="w-8 h-8 object-contain"
+            />
+            <span className="text-2xl font-bold text-sky-400">Ayllu Simi</span>
           </Link>
 
           <Link
@@ -344,7 +350,7 @@ export default function Profile() {
               </h1>
 
               <p className="text-sm text-gray-400 mt-1">
-                Mi perfil en RedSocial
+                Mi perfil en Ayllu Simi
               </p>
             </div>
 
@@ -415,9 +421,9 @@ export default function Profile() {
           <h3 className="font-bold mb-2">Información de tu cuenta</h3>
 
           <p className="text-sm text-gray-400">
-            Tu perfil permite que otros miembros de RedSocial conozcan más sobre
-            ti. Si no tienes una fotografía, mostraremos automáticamente tus
-            iniciales.
+            Tu perfil permite que otros miembros de Ayllu Simi conozcan más
+            sobre ti. Si no tienes una fotografía, mostraremos automáticamente
+            tus iniciales.
           </p>
         </div>
       </main>

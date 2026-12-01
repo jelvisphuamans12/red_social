@@ -1284,12 +1284,12 @@ export default function Feed() {
         <div className="max-w-350 mx-auto h-full px-4 lg:px-8 flex items-center justify-between gap-4">
           <Link to="/" className="shrink-0 flex items-center gap-2">
             <img
-              src={`${IMAGE_URL}/logo.svg`}
-              alt="RedSocial"
+              src="/logo.png"
+              alt="AylluSimi"
               className="w-10 h-10 object-contain"
             />
 
-            <span className="text-xl font-bold text-sky-400">RedSocial</span>
+            <span className="text-xl font-bold text-sky-400">AylluSimi</span>
           </Link>
 
           <nav className="hidden md:flex items-center gap-2">
@@ -1397,7 +1397,7 @@ export default function Feed() {
                     />
                   ) : (
                     <span className="text-white/80 font-bold text-lg">
-                      RedSocial
+                      AylluSimi
                     </span>
                   )}
                 </div>
@@ -1436,7 +1436,7 @@ export default function Feed() {
                   </h2>
 
                   <p className="text-sm text-gray-400">
-                    Mi perfil en RedSocial
+                    Mi perfil en AylluSimi
                   </p>
 
                   <Link
@@ -1526,7 +1526,7 @@ export default function Feed() {
               </div>
 
               <div className="text-xs text-gray-500 px-2">
-                RedSocial Privada · Tu comunidad digital
+                AylluSimi · Tu comunidad digital
               </div>
             </div>
           </aside>
@@ -2089,7 +2089,7 @@ export default function Feed() {
                   </div>
 
                   {[
-                    ["#RedSocial", "Comunidad"],
+                    ["#AylluSimi", "Comunidad"],
                     ["#Tecnología", "Tecnología"],
                     ["#Programación", "Desarrollo"],
                     ["#Amigos", "Comunidad"],
@@ -2141,7 +2141,7 @@ export default function Feed() {
 
                 <footer className="px-2 text-xs text-gray-500 leading-6">
                   Privacidad · Condiciones · Ayuda
-                  <br />© 2026 RedSocial Privada
+                  <br />© 2026 AylluSimi
                 </footer>
               </div>
             </aside>

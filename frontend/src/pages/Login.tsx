@@ -23,20 +23,29 @@ export default function Login() {
   };
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gray-100">
+    <div className="min-h-screen flex items-center justify-center bg-[#15202b]">
       <form
         onSubmit={handleSubmit}
-        className="bg-white p-8 rounded-lg shadow-md w-96"
+        className="bg-[#192734] border border-[#38444d] p-8 rounded-2xl shadow-xl w-96"
       >
-        <h2 className="text-2xl font-bold text-center text-blue-600 mb-6">
-          Iniciar Sesión
-        </h2>
+        <div className="flex flex-col items-center mb-6">
+          <img
+            src="/logo.png"
+            alt="Ayllu Simi"
+            className="w-16 h-16 object-contain mb-3"
+          />
+          <h2 className="text-2xl font-bold text-white">Ayllu Simi</h2>
+          <p className="text-sm text-gray-400 mt-1">
+            Inicia sesión para continuar
+          </p>
+        </div>
+
         <input
           type="email"
-          placeholder="Correo"
+          placeholder="Correo electrónico"
           value={email}
           onChange={(e) => setEmail(e.target.value)}
-          className="w-full p-2 mb-4 border rounded"
+          className="w-full p-3 mb-4 bg-[#253341] border border-[#38444d] rounded-xl text-white outline-none focus:border-sky-500 transition"
           required
         />
         <input
@@ -44,26 +53,26 @@ export default function Login() {
           placeholder="Contraseña"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
-          className="w-full p-2 mb-2 border rounded"
+          className="w-full p-3 mb-2 bg-[#253341] border border-[#38444d] rounded-xl text-white outline-none focus:border-sky-500 transition"
           required
         />
-        <div className="text-right mb-4">
+        <div className="text-right mb-6">
           <Link
             to="/forgot-password"
-            className="text-sm text-blue-500 hover:underline"
+            className="text-sm text-sky-400 hover:text-sky-300 hover:underline"
           >
             ¿Olvidaste tu contraseña?
           </Link>
         </div>
         <button
           type="submit"
-          className="w-full bg-blue-600 text-white p-2 rounded hover:bg-blue-700 transition"
+          className="w-full bg-sky-500 text-white font-bold p-3 rounded-xl hover:bg-sky-600 transition"
         >
           Entrar
         </button>
-        <p className="text-sm text-center mt-4">
+        <p className="text-sm text-center mt-6 text-gray-400">
           ¿Tienes invitación?{" "}
-          <Link to="/register" className="text-blue-500 hover:underline">
+          <Link to="/register" className="text-sky-400 hover:underline">
             Regístrate aquí
           </Link>
         </p>
