@@ -14,6 +14,8 @@ import messageRoutes from "./routes/messages.routes";
 import notificationRoutes from "./routes/notifications.routes";
 import storyRoutes from "./routes/stories.routes";
 import friendshipRoutes, { areFriends } from "./routes/friendship.routes";
+import cron from "node-cron";
+import { cleanupExpiredStories } from "./jobs/storyCleanup";
 // Si creaste password.routes.ts aparte, descomenta la siguiente línea y la de app.use("/api/auth", passwordRoutes):
 // import passwordRoutes from "./routes/password.routes";
 
@@ -281,4 +283,13 @@ io.on("connection", (socket) => {
 httpServer.listen(PORT, () => {
   console.log(`Servidor funcionando en http://localhost:${PORT}`);
   console.log("Chat en tiempo real y llamadas WebRTC habilitados");
+
+  // ⏰ CONFIGURACIÓN DEL CRON JOB (Limpieza de historias)
+  // '0 * * * *' significa que se ejecutará en el minuto 0 de cada hora.
+  cron.schedule("0 * * * *", () => {
+    cleanupExpiredStories();
+  });
+
+  // Ejecutar una vez al arrancar el servidor, por si hubo historias expiradas mientras dormía
+  cleanupExpiredStories();
 });
