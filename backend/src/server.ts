@@ -28,8 +28,10 @@ const allowedOrigins = [
   "http://localhost:5173",
   "http://192.168.109.13:5173",
   "http://redsocial.home.arpa:5173",
-  "http://app.redsocial.home.arpa:5173", // <-- AÑADIR
-  "http://api.redsocial.home.arpa:4000", // <-- AÑADIR
+  "http://app.redsocial.home.arpa:5173",
+  "http://api.redsocial.home.arpa:4000",
+  // AÑADE AQUÍ TU URL DE VERCEL
+  "https://red-social-sand.vercel.app",
 ];
 
 const isOriginAllowed = (origin?: string) => {
