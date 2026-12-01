@@ -2,11 +2,10 @@ import { Router, Response } from "express";
 import { Server } from "socket.io";
 import { PrismaClient } from "@prisma/client";
 import multer from "multer";
-import fs from "fs";
-import path from "path";
 
 import { requireAuth, AuthRequest } from "../middlewares/auth.middleware";
-import { upload } from "../config/upload";
+import { postUpload, MAX_FILE_MB, MAX_TOTAL_MB } from "../config/upload";
+import { uploadFile, removeUnusedFiles } from "../lib/storage";
 import { areFriends, getAcceptedFriendIds } from "./friendship.routes";
 
 const prisma = new PrismaClient();
@@ -21,43 +20,48 @@ router.use(requireAuth);
 const getMediaType = (mimeType: string): string => {
   if (mimeType.startsWith("image/")) return "IMAGE";
   if (mimeType.startsWith("video/")) return "VIDEO";
+  if (mimeType.startsWith("audio/")) return "AUDIO";
   return "DOCUMENT";
 };
 
-const deleteUploadedFiles = (files: Express.Multer.File[]) => {
-  for (const file of files) {
-    try {
-      if (fs.existsSync(file.path)) {
-        fs.unlinkSync(file.path);
-      }
-    } catch (error) {
-      console.error("No se pudo eliminar archivo temporal:", error);
+// Una publicación compartida solo se muestra a quien tiene permiso para verla
+const hideRestrictedPosts = async <T extends Record<string, any>>(
+  messages: T[],
+  viewerId: number,
+): Promise<T[]> => {
+  if (!messages.some((m) => m.sharedPost)) return messages;
+  const allowed = new Set([
+    viewerId,
+    ...(await getAcceptedFriendIds(viewerId)),
+  ]);
+
+  return messages.map((msg) => {
+    const post = msg.sharedPost;
+    if (!post || post.privacy === "GLOBAL" || allowed.has(post.author.id)) {
+      return msg;
     }
-  }
+    return { ...msg, sharedPost: null };
+  });
 };
 
-const getUploadCandidatePaths = (filename: string): string[] => [
-  path.join(process.cwd(), "uploads", filename),
-  path.join(__dirname, "../../uploads", filename),
-  path.join(__dirname, "../uploads", filename),
-];
+// Busca la publicación original, solo si el usuario puede verla
+const findShareablePost = async (postId: number, userId: number) => {
+  const friendIds = await getAcceptedFriendIds(userId);
+  const visible = {
+    author: { isBanned: false },
+    OR: [{ authorId: { in: [userId, ...friendIds] } }, { privacy: "GLOBAL" }],
+  };
 
-const deleteStoredUrls = (urls: string[]) => {
-  for (const fileUrl of urls) {
-    if (!fileUrl.startsWith("/uploads/")) continue;
-    const filename = path.basename(fileUrl.split("?")[0].split("#")[0]);
-    if (!filename || filename === "." || filename === "..") continue;
+  const target = await prisma.post.findFirst({
+    where: { id: postId, ...visible },
+    select: { id: true, sharedPostId: true },
+  });
+  if (!target) return null;
 
-    for (const filePath of getUploadCandidatePaths(filename)) {
-      try {
-        if (fs.existsSync(filePath)) {
-          fs.unlinkSync(filePath);
-        }
-      } catch (fileError) {
-        console.error(`No se pudo eliminar el archivo ${filename}:`, fileError);
-      }
-    }
-  }
+  return prisma.post.findFirst({
+    where: { id: target.sharedPostId ?? target.id, ...visible },
+    select: { id: true },
+  });
 };
 
 // Sanitiza mensajes de "Ver una vez" para no exponer contenido/archivos en red ni en citas
@@ -261,49 +265,10 @@ router.post("/share-post", async (req: AuthRequest, res: Response) => {
       return;
     }
 
-    const targetPost = await prisma.post.findUnique({
-      where: { id: targetPostId },
-      select: {
-        id: true,
-        authorId: true,
-        privacy: true,
-        sharedPostId: true,
-      },
-    });
-
-    if (!targetPost) {
-      res.status(404).json({ error: "Publicación no encontrada" });
-      return;
-    }
-
-    const originalPostId = targetPost.sharedPostId ?? targetPost.id;
-
-    const postToShare =
-      originalPostId === targetPost.id
-        ? targetPost
-        : await prisma.post.findUnique({
-            where: { id: originalPostId },
-            select: {
-              id: true,
-              authorId: true,
-              privacy: true,
-            },
-          });
+    const postToShare = await findShareablePost(targetPostId, senderId);
 
     if (!postToShare) {
-      res.status(404).json({
-        error: "La publicación original ya no está disponible",
-      });
-      return;
-    }
-
-    if (
-      postToShare.privacy === "PRIVATE" &&
-      postToShare.authorId !== senderId
-    ) {
-      res.status(403).json({
-        error: "No tienes permiso para compartir una publicación privada",
-      });
+      res.status(404).json({ error: "Publicación no disponible" });
       return;
     }
 
@@ -355,7 +320,8 @@ router.post("/share-post", async (req: AuthRequest, res: Response) => {
 
     if (io) {
       for (const msg of createdMessages) {
-        io.to(`user:${msg.receiverId}`).emit("new_message", msg);
+        const [forReceiver] = await hideRestrictedPosts([msg], msg.receiverId);
+        io.to(`user:${msg.receiverId}`).emit("new_message", forReceiver);
         io.to(`user:${senderId}`).emit("new_message", msg);
       }
     }
@@ -472,7 +438,10 @@ router.get("/:userId", async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const safeMessages = messages.map((msg) => sanitizeMessageForClient(msg));
+    const safeMessages = await hideRestrictedPosts(
+      messages.map((msg) => sanitizeMessageForClient(msg)),
+      currentUserId,
+    );
     res.json(safeMessages);
   } catch (error) {
     console.error("Error al obtener mensajes:", error);
@@ -598,13 +567,10 @@ router.post("/:id/open-once", async (req: AuthRequest, res: Response) => {
       viewedAt: viewedAt.toISOString(),
     };
 
-    // Destruir registros en la base de datos inmediatamente (nadie más podrá abrirlo)
-    await prisma.$transaction([
-      prisma.messageMedia.deleteMany({
-        where: { messageId },
-      }),
-      prisma.message.update({
-        where: { id: messageId },
+    // Solo una petición puede marcarlo como abierto, aunque lleguen dos a la vez
+    const opened = await prisma.$transaction(async (tx) => {
+      const claimed = await tx.message.updateMany({
+        where: { id: messageId, viewedAt: null, deletedForAll: false },
         data: {
           viewedAt,
           isRead: true,
@@ -612,13 +578,24 @@ router.post("/:id/open-once", async (req: AuthRequest, res: Response) => {
           content: "",
           sharedPostId: null,
         },
-      }),
-    ]);
+      });
+      if (claimed.count !== 1) return false;
 
-    // Eliminar el archivo físico 15 segundos después para dar tiempo al navegador a renderizarlo
+      await tx.messageMedia.deleteMany({ where: { messageId } });
+      return true;
+    });
+
+    if (!opened) {
+      res.status(410).json({
+        error: "Este mensaje ya fue abierto y no está disponible",
+      });
+      return;
+    }
+
+    // Margen para que el visor cargue el archivo antes de borrarlo
     setTimeout(() => {
-      deleteStoredUrls(fileUrls);
-    }, 15_000);
+      void removeUnusedFiles(fileUrls);
+    }, 60_000);
 
     // Notificar en tiempo real a ambos usuarios que el mensaje ① pasó a "Abierto"
     const io = req.app.get("io") as Server | undefined;
@@ -655,13 +632,13 @@ router.post("/:id/open-once", async (req: AuthRequest, res: Response) => {
 router.post(
   "/:userId",
   (req: AuthRequest, res: Response, next) => {
-    upload.array("files", 10)(req, res, (error) => {
+    postUpload.array("files", 10)(req, res, (error) => {
       if (error) {
         if (error instanceof multer.MulterError) {
           res.status(400).json({
             error:
               error.code === "LIMIT_FILE_SIZE"
-                ? "Cada archivo puede pesar como máximo 50 MB"
+                ? `Cada archivo puede pesar como máximo ${MAX_FILE_MB} MB`
                 : "No se pudieron cargar los archivos",
           });
           return;
@@ -678,6 +655,7 @@ router.post(
   },
   async (req: AuthRequest, res: Response) => {
     const files = (req.files || []) as Express.Multer.File[];
+    const uploadedUrls: string[] = [];
 
     try {
       const currentUserId = req.user!.id;
@@ -706,7 +684,6 @@ router.post(
           : null;
 
       if (!Number.isInteger(receiverId) || receiverId <= 0) {
-        deleteUploadedFiles(files);
         res.status(400).json({
           error: "ID de destinatario inválido",
         });
@@ -714,7 +691,6 @@ router.post(
       }
 
       if (receiverId === currentUserId) {
-        deleteUploadedFiles(files);
         res.status(400).json({
           error: "No puedes enviarte mensajes a ti mismo",
         });
@@ -725,7 +701,6 @@ router.post(
         sharedPostId !== null &&
         (!Number.isInteger(sharedPostId) || sharedPostId <= 0)
       ) {
-        deleteUploadedFiles(files);
         res.status(400).json({
           error: "ID de publicación compartida inválido",
         });
@@ -736,7 +711,6 @@ router.post(
         replyToId !== null &&
         (!Number.isInteger(replyToId) || replyToId <= 0)
       ) {
-        deleteUploadedFiles(files);
         res.status(400).json({
           error: "ID de mensaje al que respondes inválido",
         });
@@ -744,7 +718,6 @@ router.post(
       }
 
       if (content.length > 5000) {
-        deleteUploadedFiles(files);
         res.status(400).json({
           error: "El mensaje no puede superar los 5000 caracteres",
         });
@@ -770,7 +743,6 @@ router.post(
       });
 
       if (!receiver || receiver.isBanned) {
-        deleteUploadedFiles(files);
         res.status(404).json({
           error: "Usuario no disponible",
         });
@@ -779,7 +751,6 @@ router.post(
 
       const canChat = await areFriends(currentUserId, receiverId);
       if (!canChat) {
-        deleteUploadedFiles(files);
         res.status(403).json({
           error:
             "Solo puedes enviar mensajes a amigos que hayan aceptado tu solicitud",
@@ -800,7 +771,6 @@ router.post(
         });
 
         if (!parentMessage) {
-          deleteUploadedFiles(files);
           res.status(404).json({
             error:
               "El mensaje al que intentas responder no existe en este chat",
@@ -812,58 +782,29 @@ router.post(
       let resolvedSharedPostId: number | null = null;
 
       if (sharedPostId !== null) {
-        const targetPost = await prisma.post.findUnique({
-          where: { id: sharedPostId },
-          select: {
-            id: true,
-            authorId: true,
-            privacy: true,
-            sharedPostId: true,
-          },
-        });
-
-        if (!targetPost) {
-          deleteUploadedFiles(files);
-          res.status(404).json({
-            error: "La publicación que intentas compartir no existe",
-          });
-          return;
-        }
-
-        const originalId = targetPost.sharedPostId ?? targetPost.id;
-
-        const originalPost =
-          originalId === targetPost.id
-            ? targetPost
-            : await prisma.post.findUnique({
-                where: { id: originalId },
-                select: {
-                  id: true,
-                  authorId: true,
-                  privacy: true,
-                },
-              });
+        const originalPost = await findShareablePost(
+          sharedPostId,
+          currentUserId,
+        );
 
         if (!originalPost) {
-          deleteUploadedFiles(files);
-          res.status(404).json({
-            error: "La publicación original ya no está disponible",
-          });
-          return;
-        }
-
-        if (
-          originalPost.privacy === "PRIVATE" &&
-          originalPost.authorId !== currentUserId
-        ) {
-          deleteUploadedFiles(files);
-          res.status(403).json({
-            error: "No tienes permiso para compartir una publicación privada",
-          });
+          res.status(404).json({ error: "Publicación no disponible" });
           return;
         }
 
         resolvedSharedPostId = originalPost.id;
+      }
+
+      const totalSize = files.reduce((sum, file) => sum + file.size, 0);
+      if (totalSize > MAX_TOTAL_MB * 1024 * 1024) {
+        res.status(413).json({
+          error: `Los archivos no pueden superar ${MAX_TOTAL_MB} MB en total`,
+        });
+        return;
+      }
+
+      for (const file of files) {
+        uploadedUrls.push(await uploadFile(file, `messages/${currentUserId}`));
       }
 
       const message = await prisma.message.create({
@@ -876,7 +817,7 @@ router.post(
           isViewOnce,
           media: {
             create: files.map((file, index) => ({
-              url: `/uploads/${file.filename}`,
+              url: uploadedUrls[index],
               originalName: file.originalname,
               mimeType: file.mimetype,
               fileSize: file.size,
@@ -889,18 +830,28 @@ router.post(
       });
 
       const safeMessage = sanitizeMessageForClient(message);
-      const io = req.app.get("io") as Server | undefined;
 
-      if (io) {
-        io.to(`user:${receiverId}`).emit("new_message", safeMessage);
-        io.to(`user:${currentUserId}`).emit("new_message", safeMessage);
+      // Un fallo al avisar no debe borrar los archivos de un mensaje guardado
+      try {
+        const io = req.app.get("io") as Server | undefined;
+
+        if (io) {
+          const [forReceiver] = await hideRestrictedPosts(
+            [safeMessage],
+            receiverId,
+          );
+          io.to(`user:${receiverId}`).emit("new_message", forReceiver);
+          io.to(`user:${currentUserId}`).emit("new_message", safeMessage);
+        }
+      } catch (error) {
+        console.error("No se pudo notificar el mensaje:", error);
       }
 
       res.status(201).json(safeMessage);
     } catch (error) {
       console.error("Error al enviar mensaje:", error);
 
-      deleteUploadedFiles(files);
+      await removeUnusedFiles(uploadedUrls);
 
       res.status(500).json({
         error: "Error al enviar el mensaje",
@@ -989,7 +940,7 @@ router.delete("/:id", async (req: AuthRequest, res: Response) => {
         }),
       ]);
 
-      deleteStoredUrls(fileUrls);
+      await removeUnusedFiles(fileUrls);
 
       if (io) {
         const eventData = {

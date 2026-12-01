@@ -39,11 +39,31 @@ const fileFilter: multer.Options["fileFilter"] = (_req, file, cb) => {
   }
 };
 
+// Las publicaciones también admiten audio
+const audioMimeTypes = new Set([
+  "audio/mpeg",
+  "audio/mp3",
+  "audio/wav",
+  "audio/ogg",
+  "audio/webm",
+  "audio/aac",
+  "audio/mp4",
+  "audio/x-m4a",
+]);
+
+const postFileFilter: multer.Options["fileFilter"] = (req, file, cb) => {
+  if (audioMimeTypes.has(file.mimetype)) {
+    cb(null, true);
+  } else {
+    fileFilter!(req, file, cb);
+  }
+};
+
 // ---------- Publicaciones: en memoria, para enviarlas a Supabase ----------
 export const postUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: MAX_FILE_MB * 1024 * 1024, files: MAX_FILES },
-  fileFilter,
+  fileFilter: postFileFilter,
 });
 
 // ---------- Otras rutas: en disco, igual que antes ----------

@@ -1,10 +1,11 @@
 import { Router, Response } from "express";
 import { PrismaClient } from "@prisma/client";
 import multer from "multer";
-import fs from "fs";
 
 import { requireAuth, AuthRequest } from "../middlewares/auth.middleware";
-import { upload } from "../config/upload";
+import { postUpload, MAX_FILE_MB } from "../config/upload";
+import { uploadFile, removeUnusedFiles } from "../lib/storage";
+import { areFriends, getAcceptedFriendIds } from "./friendship.routes";
 
 const prisma = new PrismaClient();
 const router = Router();
@@ -25,18 +26,6 @@ const getMediaType = (mimeType: string): string => {
   return mimeType.startsWith("image/") ? "IMAGE" : "VIDEO";
 };
 
-const deleteUploadedFile = (file?: Express.Multer.File) => {
-  if (!file) return;
-
-  try {
-    if (fs.existsSync(file.path)) {
-      fs.unlinkSync(file.path);
-    }
-  } catch (error) {
-    console.error("Error al eliminar archivo:", error);
-  }
-};
-
 // ==========================================
 // 1. PUBLICAR UNA HISTORIA
 // ==========================================
@@ -44,13 +33,13 @@ const deleteUploadedFile = (file?: Express.Multer.File) => {
 router.post(
   "/",
   (req: AuthRequest, res: Response, next) => {
-    upload.single("file")(req, res, (error) => {
+    postUpload.single("file")(req, res, (error) => {
       if (error) {
         if (error instanceof multer.MulterError) {
           res.status(400).json({
             error:
               error.code === "LIMIT_FILE_SIZE"
-                ? "La historia no puede superar los 50 MB"
+                ? `La historia no puede superar los ${MAX_FILE_MB} MB`
                 : "No se pudo cargar el archivo",
           });
           return;
@@ -67,6 +56,7 @@ router.post(
   },
   async (req: AuthRequest, res: Response) => {
     const file = req.file;
+    let uploadedUrl: string | null = null;
 
     try {
       const userId = req.user!.id;
@@ -79,8 +69,6 @@ router.post(
       }
 
       if (!ALLOWED_STORY_TYPES.has(file.mimetype)) {
-        deleteUploadedFile(file);
-
         res.status(400).json({
           error: "Solo se permiten imágenes y videos",
         });
@@ -91,8 +79,6 @@ router.post(
         typeof req.body.caption === "string" ? req.body.caption.trim() : "";
 
       if (caption.length > 500) {
-        deleteUploadedFile(file);
-
         res.status(400).json({
           error: "El texto no puede superar los 500 caracteres",
         });
@@ -108,8 +94,6 @@ router.post(
       });
 
       if (!user || user.isBanned) {
-        deleteUploadedFile(file);
-
         res.status(403).json({
           error: "No tienes permiso para publicar historias",
         });
@@ -148,10 +132,12 @@ router.post(
           ? "GLOBAL"
           : "FRIENDS";
 
+      uploadedUrl = await uploadFile(file, `stories/${userId}`);
+
       const story = await prisma.story.create({
         data: {
           caption: caption || null,
-          url: `${process.env.BACKEND_URL || `${req.protocol}://${req.get("host")}`}/uploads/${file.filename}`,
+          url: uploadedUrl,
           originalName: file.originalname,
           mimeType: file.mimetype,
           fileSize: file.size,
@@ -181,17 +167,26 @@ router.post(
         },
       });
 
-      const io = req.app.get("io");
-
-      if (io) {
-        io.emit("new_story", story);
+      // Un fallo al avisar no debe borrar una historia ya guardada
+      try {
+        const io = req.app.get("io");
+        if (privacy === "GLOBAL") {
+          io?.emit("new_story", story);
+        } else {
+          // "Solo amigos": avisar únicamente al autor y a sus amigos
+          const friendIds = await getAcceptedFriendIds(userId);
+          const rooms = [userId, ...friendIds].map((id) => `user:${id}`);
+          io?.to(rooms).emit("new_story", story);
+        }
+      } catch (error) {
+        console.error("No se pudo notificar la historia:", error);
       }
 
       res.status(201).json(story);
     } catch (error) {
       console.error("Error al publicar historia:", error);
 
-      deleteUploadedFile(file);
+      if (uploadedUrl) await removeUnusedFiles([uploadedUrl]);
 
       res.status(500).json({
         error: "No se pudo publicar la historia",
@@ -310,10 +305,18 @@ router.post("/:id/view", async (req: AuthRequest, res: Response) => {
       },
       select: {
         id: true,
+        authorId: true,
+        privacy: true,
       },
     });
 
-    if (!story) {
+    const canView =
+      story &&
+      (story.privacy === "GLOBAL" ||
+        story.authorId === userId ||
+        (await areFriends(userId, story.authorId)));
+
+    if (!canView) {
       res.status(404).json({
         error: "La historia no existe o ha expirado",
       });
@@ -457,19 +460,7 @@ router.delete("/:id", async (req: AuthRequest, res: Response) => {
       },
     });
 
-    const filePath = require("path").resolve(
-      process.cwd(),
-      "uploads",
-      story.url.replace("/uploads/", ""),
-    );
-
-    try {
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-      }
-    } catch (error) {
-      console.error("No se pudo eliminar el archivo:", error);
-    }
+    await removeUnusedFiles([story.url]);
 
     res.json({
       message: "Historia eliminada correctamente",

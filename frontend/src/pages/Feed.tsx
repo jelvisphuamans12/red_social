@@ -114,7 +114,8 @@ const API_URL = BACKEND_URL;
 const IMAGE_URL = "/images";
 
 const MAX_FILES = 10;
-const MAX_FILE_SIZE = 50 * 1024 * 1024;
+const MAX_FILE_SIZE = 20 * 1024 * 1024; // igual que el backend
+const MAX_TOTAL_SIZE = 50 * 1024 * 1024;
 
 const ACCEPTED_TYPES = [
   "image/jpeg",
@@ -474,10 +475,21 @@ export default function Feed() {
       }
 
       if (file.size > MAX_FILE_SIZE) {
-        toast.error(`${file.name} supera el límite de 50 MB`);
+        toast.error(`${file.name} supera el límite de 20 MB`);
         e.target.value = "";
         return;
       }
+    }
+
+    const totalSize = [...selectedFiles, ...files].reduce(
+      (total, file) => total + file.size,
+      0,
+    );
+
+    if (totalSize > MAX_TOTAL_SIZE) {
+      toast.error("Los archivos no pueden superar 50 MB en total");
+      e.target.value = "";
+      return;
     }
 
     setSelectedFiles((current) => [...current, ...files]);
@@ -561,10 +573,11 @@ export default function Feed() {
 
       toast.success("¡Publicación creada!");
       await fetchPosts();
-    } catch (error) {
+    } catch (error: any) {
       console.error("Error al crear publicación:", error);
       toast.error(
-        "Error al publicar. Comprueba los archivos e inténtalo nuevamente.",
+        error.response?.data?.error ||
+          "Error al publicar. Comprueba los archivos e inténtalo nuevamente.",
       );
     } finally {
       setIsPosting(false);

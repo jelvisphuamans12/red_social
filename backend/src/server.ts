@@ -1,7 +1,7 @@
+import "dotenv/config"; // debe ser la primera línea
 import express, { Request, Response } from "express";
 import cors from "cors";
 import helmet from "helmet";
-import dotenv from "dotenv";
 import path from "path";
 import http from "http";
 import jwt from "jsonwebtoken";
@@ -17,8 +17,6 @@ import storyRoutes from "./routes/stories.routes";
 import friendshipRoutes, { areFriends } from "./routes/friendship.routes";
 // Si creaste password.routes.ts aparte, descomenta la siguiente línea y la de app.use("/api/auth", passwordRoutes):
 // import passwordRoutes from "./routes/password.routes";
-
-dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 4000;
@@ -153,57 +151,59 @@ io.on("connection", (socket) => {
     lastSeen: null,
   });
 
-  // ==========================================
-  // INDICADOR DE "ESCRIBIENDO..." EN TIEMPO REAL
-  // ==========================================
-  socket.on("chat:typing", async (data: { toUserId: number }) => {
-    if (!data?.toUserId) return;
-    const allowed = await areFriends(userId, Number(data.toUserId));
-    if (!allowed) return;
-    io.to(`user:${data.toUserId}`).emit("chat:typing", {
-      fromUserId: userId,
-    });
-  });
+  // Ejecuta la acción solo entre amigos. Un dato erróneo o un fallo
+  // de la base de datos no debe tumbar el servidor.
+  // Los eventos se procesan en orden de llegada (importante para WebRTC)
+  let eventQueue: Promise<void> = Promise.resolve();
 
-  socket.on("chat:stop_typing", async (data: { toUserId: number }) => {
-    if (!data?.toUserId) return;
-    const allowed = await areFriends(userId, Number(data.toUserId));
-    if (!allowed) return;
-    io.to(`user:${data.toUserId}`).emit("chat:stop_typing", {
-      fromUserId: userId,
-    });
-  });
+  const onFriendEvent = <T extends { toUserId: number }>(
+    event: string,
+    action: (data: T, toUserId: number) => void,
+    onDenied?: (toUserId: number) => void,
+  ) => {
+    const handle = async (data: T) => {
+      try {
+        const toUserId = Number(data?.toUserId);
+        if (!Number.isInteger(toUserId) || toUserId <= 0) return;
 
-  // ==========================================
-  // SEÑALIZACIÓN WEBRTC (LLAMADAS Y VIDEOLLAMADAS)
-  // ==========================================
-
-  // 1. Iniciar llamada (voz o video)
-  socket.on(
-    "call:initiate",
-    async (data: {
-      toUserId: number;
-      offer: unknown;
-      callType: "audio" | "video";
-      callerName: string;
-      callerAvatar: string | null;
-    }) => {
-      const allowed = await areFriends(userId, Number(data.toUserId));
-      if (!allowed) {
-        socket.emit("call:unavailable", {
-          toUserId: data.toUserId,
-          reason: "Solo puedes llamar a amigos que hayan aceptado tu solicitud",
-        });
-        return;
+        if (!(await areFriends(userId, toUserId))) {
+          onDenied?.(toUserId);
+          return;
+        }
+        action(data, toUserId);
+      } catch (error) {
+        console.error(`Error en el evento ${event}:`, error);
       }
+    };
 
-      const targetRoom = `user:${data.toUserId}`;
-      const roomSockets = io.sockets.adapter.rooms.get(targetRoom);
+    socket.on(event, (data: T) => {
+      eventQueue = eventQueue.then(() => handle(data));
+    });
+  };
+
+  // ---------- Indicador "escribiendo..." ----------
+  for (const event of ["chat:typing", "chat:stop_typing"]) {
+    onFriendEvent(event, (_data, toUserId) => {
+      io.to(`user:${toUserId}`).emit(event, { fromUserId: userId });
+    });
+  }
+
+  // ---------- Señalización WebRTC ----------
+  onFriendEvent<{
+    toUserId: number;
+    offer: unknown;
+    callType: "audio" | "video";
+    callerName: string;
+    callerAvatar: string | null;
+  }>(
+    "call:initiate",
+    (data, toUserId) => {
+      const targetRoom = `user:${toUserId}`;
 
       // Si el destinatario no está conectado, avisar inmediatamente
-      if (!roomSockets || roomSockets.size === 0) {
+      if (!io.sockets.adapter.rooms.get(targetRoom)?.size) {
         socket.emit("call:unavailable", {
-          toUserId: data.toUserId,
+          toUserId,
           reason: "El usuario no está conectado en este momento",
         });
         return;
@@ -217,40 +217,46 @@ io.on("connection", (socket) => {
         callType: data.callType,
       });
     },
+    (toUserId) => {
+      socket.emit("call:unavailable", {
+        toUserId,
+        reason: "Solo puedes llamar a amigos que hayan aceptado tu solicitud",
+      });
+    },
   );
 
-  // 2. Aceptar llamada y devolver respuesta SDP
-  socket.on("call:accept", (data: { toUserId: number; answer: unknown }) => {
-    io.to(`user:${data.toUserId}`).emit("call:accepted", {
-      fromUserId: userId,
-      answer: data.answer,
-    });
-  });
+  onFriendEvent<{ toUserId: number; answer: unknown }>(
+    "call:accept",
+    (data, toUserId) => {
+      io.to(`user:${toUserId}`).emit("call:accepted", {
+        fromUserId: userId,
+        answer: data.answer,
+      });
+    },
+  );
 
-  // 3. Intercambiar candidatos ICE
-  socket.on(
+  onFriendEvent<{ toUserId: number; candidate: unknown }>(
     "call:ice-candidate",
-    (data: { toUserId: number; candidate: unknown }) => {
-      io.to(`user:${data.toUserId}`).emit("call:ice-candidate", {
+    (data, toUserId) => {
+      io.to(`user:${toUserId}`).emit("call:ice-candidate", {
         fromUserId: userId,
         candidate: data.candidate,
       });
     },
   );
 
-  // 4. Rechazar llamada
-  socket.on("call:reject", (data: { toUserId: number; reason?: string }) => {
-    io.to(`user:${data.toUserId}`).emit("call:rejected", {
-      fromUserId: userId,
-      reason: data.reason || "Llamada rechazada",
-    });
-  });
+  onFriendEvent<{ toUserId: number; reason?: string }>(
+    "call:reject",
+    (data, toUserId) => {
+      io.to(`user:${toUserId}`).emit("call:rejected", {
+        fromUserId: userId,
+        reason: data.reason || "Llamada rechazada",
+      });
+    },
+  );
 
-  // 5. Colgar / Finalizar llamada
-  socket.on("call:hangup", (data: { toUserId: number }) => {
-    io.to(`user:${data.toUserId}`).emit("call:ended", {
-      fromUserId: userId,
-    });
+  onFriendEvent("call:hangup", (_data, toUserId) => {
+    io.to(`user:${toUserId}`).emit("call:ended", { fromUserId: userId });
   });
 
   socket.on("disconnect", () => {

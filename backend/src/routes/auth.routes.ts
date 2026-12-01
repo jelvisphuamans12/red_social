@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken";
 import { PrismaClient } from "@prisma/client";
 import { z } from "zod";
 import crypto from "crypto";
+import { limitByEmail } from "../middlewares/rateLimit";
 
 const router = Router();
 const prisma = new PrismaClient();
@@ -129,8 +130,10 @@ router.post("/register", async (req: Request, res: Response): Promise<void> => {
     const invite = await prisma.invite.findUnique({
       where: { code: inviteCode },
     });
-    if (!invite) {
-      res.status(400).json({ error: "Código de invitación inválido" });
+    if (!invite || invite.usedById !== null) {
+      res
+        .status(400)
+        .json({ error: "Código de invitación inválido o ya utilizado" });
       return;
     }
 
@@ -158,14 +161,25 @@ router.post("/register", async (req: Request, res: Response): Promise<void> => {
       ? await hashSecurityAnswer(normalizedAnswer)
       : null;
 
-    const newUser = await prisma.user.create({
-      data: {
-        name,
-        email,
-        passwordHash,
-        securityQuestion: normalizedQuestion,
-        securityAnswerHash,
-      },
+    // El usuario se crea y la invitación se consume juntos, o nada
+    const newUser = await prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          name,
+          email,
+          passwordHash,
+          securityQuestion: normalizedQuestion,
+          securityAnswerHash,
+        },
+      });
+
+      const claimed = await tx.invite.updateMany({
+        where: { id: invite.id, usedById: null },
+        data: { usedById: user.id },
+      });
+      if (claimed.count !== 1) throw new Error("INVITE_USED");
+
+      return user;
     });
 
     // 4. Generar Token
@@ -185,52 +199,63 @@ router.post("/register", async (req: Request, res: Response): Promise<void> => {
       res.status(400).json({ error: error.issues[0].message });
       return;
     }
+    if (error instanceof Error && error.message === "INVITE_USED") {
+      res
+        .status(400)
+        .json({ error: "El código de invitación ya fue utilizado" });
+      return;
+    }
     console.error("Error en register:", error);
     res.status(500).json({ error: "Error interno del servidor" });
   }
 });
 
 // POST /api/auth/login
-router.post("/login", async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { email: rawEmail, password } = loginSchema.parse(req.body);
-    const email = rawEmail.trim().toLowerCase();
+router.post(
+  "/login",
+  limitByEmail(10),
+  async (req: Request, res: Response): Promise<void> => {
+    try {
+      const { email: rawEmail, password } = loginSchema.parse(req.body);
+      const email = rawEmail.trim().toLowerCase();
 
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
-      res.status(401).json({ error: "Credenciales inválidas" });
-      return;
+      const user = await prisma.user.findUnique({ where: { email } });
+      if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+        res.status(401).json({ error: "Credenciales inválidas" });
+        return;
+      }
+
+      if (user.isBanned) {
+        res.status(403).json({ error: "Tu cuenta está suspendida" });
+        return;
+      }
+
+      const token = jwt.sign(
+        { id: user.id, role: user.role },
+        process.env.JWT_SECRET as string,
+        { expiresIn: "7d" },
+      );
+
+      res.json({
+        message: "Login exitoso",
+        token,
+        user: { id: user.id, name: user.name, role: user.role },
+      });
+    } catch (error) {
+      if (error instanceof z.ZodError) {
+        res.status(400).json({ error: error.issues[0].message });
+        return;
+      }
+      console.error("Error en login:", error);
+      res.status(500).json({ error: "Error interno del servidor" });
     }
-
-    if (user.isBanned) {
-      res.status(403).json({ error: "Tu cuenta está suspendida" });
-      return;
-    }
-
-    const token = jwt.sign(
-      { id: user.id, role: user.role },
-      process.env.JWT_SECRET as string,
-      { expiresIn: "7d" },
-    );
-
-    res.json({
-      message: "Login exitoso",
-      token,
-      user: { id: user.id, name: user.name, role: user.role },
-    });
-  } catch (error) {
-    if (error instanceof z.ZodError) {
-      res.status(400).json({ error: error.issues[0].message });
-      return;
-    }
-    console.error("Error en login:", error);
-    res.status(500).json({ error: "Error interno del servidor" });
-  }
-});
+  },
+);
 
 // POST /api/auth/forgot-password
 router.post(
   "/forgot-password",
+  limitByEmail(3),
   async (req: Request, res: Response): Promise<void> => {
     const genericResponse = {
       message:
@@ -266,6 +291,7 @@ router.post(
 // POST /api/auth/security-question
 router.post(
   "/security-question",
+  limitByEmail(10),
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { email: rawEmail } = securityQuestionSchema.parse(req.body);
@@ -296,6 +322,7 @@ router.post(
 // POST /api/auth/verify-security-answer
 router.post(
   "/verify-security-answer",
+  limitByEmail(5),
   async (req: Request, res: Response): Promise<void> => {
     try {
       const { email: rawEmail, answer } = verifySecurityAnswerSchema.parse(
@@ -342,6 +369,7 @@ router.post(
 // POST /api/auth/reset-password
 router.post(
   "/reset-password",
+  limitByEmail(5),
   async (req: Request, res: Response): Promise<void> => {
     try {
       const parsed = resetPasswordSchema.parse(req.body);

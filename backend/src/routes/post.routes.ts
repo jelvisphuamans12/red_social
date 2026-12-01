@@ -64,6 +64,7 @@ function parseId(value: unknown): number | null {
 function getMediaType(mimeType: string): string {
   if (mimeType.startsWith("image/")) return "IMAGE";
   if (mimeType.startsWith("video/")) return "VIDEO";
+  if (mimeType.startsWith("audio/")) return "AUDIO";
   return "DOCUMENT";
 }
 
@@ -127,6 +128,38 @@ async function removeFromStorage(paths: string[]) {
   } catch (error) {
     console.error("Error al eliminar de Supabase:", error, paths);
   }
+}
+
+// Borra solo los archivos que ya no usa ningún otro registro.
+// Ante cualquier duda o error, el archivo se conserva.
+async function removeUnusedFiles(urls: string[]) {
+  const paths: string[] = [];
+
+  for (const url of new Set(urls)) {
+    const objectPath = getStoragePath(url);
+    if (!objectPath) continue;
+
+    try {
+      const uses = await Promise.all([
+        prisma.postMedia.count({ where: { url } }),
+        prisma.post.count({ where: { imageUrl: url } }),
+        prisma.messageMedia.count({ where: { url } }),
+        prisma.story.count({ where: { OR: [{ url }, { musicUrl: url }] } }),
+        prisma.user.count({
+          where: { OR: [{ avatarUrl: url }, { coverUrl: url }] },
+        }),
+      ]);
+      if (uses.every((count) => count === 0)) paths.push(objectPath);
+    } catch (error) {
+      console.error(
+        "No se pudo comprobar el archivo; se conserva:",
+        url,
+        error,
+      );
+    }
+  }
+
+  await removeFromStorage(paths);
 }
 
 // Sube en grupos de 3. Anota cada ruta subida para poder limpiar si algo falla.
@@ -218,9 +251,19 @@ router.get(
         reactions: { select: reactionSelect },
       };
 
+      const friendIds = await getAcceptedFriendIds(userId);
+      const allowedAuthorIds = new Set([userId, ...friendIds]);
+
       const posts = await prisma.post.findMany({
         where: await visiblePostsWhere(userId),
         include: {
+          _count: { select: { shares: true } },
+          sharedPost: {
+            include: {
+              author: { select: { ...authorSelect, isBanned: true } },
+              media: { orderBy: { position: "asc" } },
+            },
+          },
           author: { select: authorSelect },
           media: { orderBy: { position: "asc" } },
           reactions: { select: reactionSelect },
@@ -242,11 +285,25 @@ router.get(
       });
 
       res.json(
-        posts.map(({ reactions, comments, ...post }) => {
+        posts.map(({ reactions, comments, sharedPost, _count, ...post }) => {
           const summary = summarizeReactions(reactions, userId);
+
+          // El original solo se muestra si ESTE usuario tiene permiso de verlo
+          let visibleShared = null;
+          if (
+            sharedPost &&
+            !sharedPost.author.isBanned &&
+            (sharedPost.privacy === "GLOBAL" ||
+              allowedAuthorIds.has(sharedPost.authorId))
+          ) {
+            const { isBanned, ...author } = sharedPost.author;
+            visibleShared = { ...sharedPost, author };
+          }
 
           return {
             ...post,
+            sharedPost: visibleShared,
+            sharesCount: _count.shares,
             myReaction: summary.myReaction,
             reactionCounts: summary.reactionCounts,
             likesCount: summary.reactionsCount,
@@ -349,6 +406,71 @@ router.post(
       res
         .status(500)
         .json({ error: "Error al guardar la publicación y sus archivos." });
+    }
+  },
+);
+
+// ---------------- Compartir en el muro ----------------
+
+// POST /api/posts/:id/share
+// Body: { content?: string, privacy?: "FRIENDS" | "GLOBAL" }
+router.post(
+  "/:id/share",
+  requireAuth,
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    const postId = parseId(req.params.id);
+    const content =
+      typeof req.body?.content === "string" ? req.body.content.trim() : "";
+    const privacy = req.body?.privacy === "GLOBAL" ? "GLOBAL" : "FRIENDS";
+
+    if (!postId) {
+      res.status(400).json({ error: "ID de publicación inválido" });
+      return;
+    }
+    if (content.length > MAX_TEXT) {
+      res.status(400).json({
+        error: `El texto no puede superar los ${MAX_TEXT} caracteres.`,
+      });
+      return;
+    }
+
+    try {
+      const userId = req.user!.id;
+      const visible = await visiblePostsWhere(userId);
+
+      const target = await prisma.post.findFirst({
+        where: { id: postId, ...visible },
+        select: { id: true, sharedPostId: true },
+      });
+
+      // Si ya es un compartido, se comparte el original (con su permiso)
+      const original = target
+        ? await prisma.post.findFirst({
+            where: { id: target.sharedPostId ?? target.id, ...visible },
+            select: { id: true },
+          })
+        : null;
+
+      if (!original) {
+        res.status(404).json({ error: "Publicación no disponible" });
+        return;
+      }
+
+      const post = await prisma.post.create({
+        data: {
+          content,
+          privacy,
+          authorId: userId,
+          sharedPostId: original.id,
+        },
+      });
+
+      res
+        .status(201)
+        .json({ message: "Publicación compartida correctamente", post });
+    } catch (error) {
+      console.error("Error al compartir publicación:", error);
+      res.status(500).json({ error: "No se pudo compartir la publicación" });
     }
   },
 );
@@ -757,16 +879,13 @@ router.delete(
         return;
       }
 
-      const urls = [post.imageUrl, ...post.media.map((m) => m.url)];
-      const paths = new Set(
-        urls
-          .map((url) => (url ? getStoragePath(url) : null))
-          .filter((p): p is string => p !== null),
+      const urls = [post.imageUrl, ...post.media.map((m) => m.url)].filter(
+        (url): url is string => Boolean(url),
       );
 
-      // Primero la base de datos (cascada) y después los archivos
+      // Primero la base de datos (cascada) y después los archivos sin uso
       await prisma.post.delete({ where: { id: postId } });
-      await removeFromStorage([...paths]);
+      await removeUnusedFiles(urls);
 
       res.json({ message: "Publicación eliminada correctamente", postId });
     } catch (error) {
